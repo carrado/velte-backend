@@ -17,6 +17,15 @@ import Store from "../../models/Store.model.js";
 import { AppError } from "../../middleware/errorHandler.js";
 import { computeCharge } from "../../utils/commission.js";
 import { checkoutEligibility } from "../../utils/cartEligibility.js";
+import { pickupPinFor, deliveryCodeFor } from "../../utils/pickupPin.js";
+import DeliveryJob from "../../models/DeliveryJob.model.js";
+import {
+  quoteSingleFirm,
+  createJobForOrder,
+  reassignableOptions,
+  reassignDelivery,
+} from "../../services/deliveryJobs.service.js";
+import { canonicalState, evaluateOwnLogistics } from "../../utils/deliveryRules.js";
 import {
   initializeTransaction,
   verifyTransaction,
@@ -45,7 +54,9 @@ function normalizeNgMobile(raw) {
   return NG_MOBILE.test(n) ? n : null;
 }
 
-function parseFulfillment(input) {
+// `pickup`: the buyer is collecting in person, so there is no delivery address
+// to give. Everything else still needs one.
+function parseFulfillment(input, { pickup = false } = {}) {
   const name = String(input?.name ?? "").trim();
   const address = String(input?.address ?? "").trim();
   const phone = normalizeNgMobile(input?.phone);
@@ -58,23 +69,113 @@ function parseFulfillment(input) {
       400,
     );
   }
-  if (address.length < 8 || address.length > 300) {
+  if (pickup ? address.length > 300 : address.length < 8 || address.length > 300) {
     throw new AppError(
       "Add a delivery address the vendor can find — street, area, landmark.",
       400,
     );
   }
-  return { name, phone, address };
+  // Where the order is going. Optional in general, but required (and checked)
+  // for a personal rider or an in-person pickup — see utils/deliveryRules.js.
+  const rawState = String(input?.state ?? "").trim();
+  const state = canonicalState(rawState);
+  if (rawState && !state) {
+    throw new AppError("Choose a valid Nigerian state.", 400);
+  }
+  return { name, phone, address: address || null, state };
 }
 
-function presentFulfillment(fulfillment) {
-  if (!fulfillment?.name || !fulfillment?.phone || !fulfillment?.address) {
-    return null;
+// The buyer's own courier (BYOL), chosen on the product page. Optional — an
+// absent value is an ordinary vendor-delivered order. A rider needs a
+// reachable Nigerian number; a company needs only a name (its email is
+// whatever the buyer invited it on).
+function parseByol(input, buyerName) {
+  if (input == null) return null;
+  const kind = input?.courierKind;
+  if (kind !== "company" && kind !== "personal" && kind !== "self") {
+    throw new AppError("Choose a logistics company, a personal rider, or pick it up yourself.", 400);
   }
+  // The buyer collecting in person: no courier to name, the buyer is it.
+  if (kind === "self") {
+    return {
+      courierKind: kind,
+      courierName: String(buyerName ?? "").trim().slice(0, 100) || "Buyer",
+      courierPhone: null,
+      courierEmail: null,
+    };
+  }
+  // A Velte logistics firm the buyer picked from the list, not a company they
+  // typed. Its name and price are filled in at checkout from the firm's own
+  // account and rates — nothing about it is taken on trust from the browser.
+  if (kind === "company" && input?.logisticsFirmId != null) {
+    if (!mongoose.isValidObjectId(input.logisticsFirmId)) {
+      throw new AppError("That delivery company isn't available.", 400);
+    }
+    return {
+      courierKind: kind,
+      courierName: "Velte delivery",
+      courierPhone: null,
+      courierEmail: null,
+      logisticsFirmId: new mongoose.Types.ObjectId(String(input.logisticsFirmId)),
+    };
+  }
+  const name = String(input?.courierName ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (name.length < 2 || name.length > 100) {
+    throw new AppError("Add the name of your courier.", 400);
+  }
+  if (kind === "personal") {
+    const phone = normalizeNgMobile(input?.courierPhone);
+    if (!phone) {
+      throw new AppError("Add your rider's Nigerian phone number.", 400);
+    }
+    return { courierKind: kind, courierName: name, courierPhone: phone, courierEmail: null };
+  }
+  const email = String(input?.courierEmail ?? "").trim().toLowerCase();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new AppError("That courier email doesn't look right.", 400);
+  }
+  return { courierKind: kind, courierName: name, courierPhone: null, courierEmail: email || null };
+}
+
+// What anyone may see of the courier choice. The rider's phone stays off it:
+// the vendor needs to know WHO is coming, not to have a number to ring.
+function presentByol(order) {
+  if (!order.byol?.courierKind) return null;
+  return {
+    courierKind: order.byol.courierKind,
+    courierName: order.byol.courierName,
+    // A vetted Velte logistics firm, carried as a tracked delivery job.
+    velteFirm: Boolean(order.byol.logisticsFirmId),
+  };
+}
+
+// The PIN is for the BUYER ONLY: it is the proof that this buyer authorised
+// this courier, so it must never ride along on anything a vendor can read.
+// It is offered while there is still a handover to make.
+//
+// Not for a Velte firm: there the buyer authorised the courier in the app by
+// choosing and paying it, so the PIN goes to the firm's own job screen instead
+// (services/deliveryJobs.service.js presentJob) and the buyer's code is the
+// DELIVERY code, shown once the goods are on the way.
+function buyerPickupPin(order) {
+  if (!order.byol?.courierKind) return null;
+  if (order.byol.logisticsFirmId) return null;
+  if (order.handoverVerifiedAt) return null;
+  if (order.status !== "paid" && order.status !== "accepted") return null;
+  return pickupPinFor(order);
+}
+
+// The address is null for an in-person pickup — nothing to deliver.
+function presentFulfillment(fulfillment) {
+  if (!fulfillment?.name || !fulfillment?.phone) return null;
   return {
     name: fulfillment.name,
     phone: fulfillment.phone,
-    address: fulfillment.address,
+    address: fulfillment.address ?? null,
+    state: fulfillment.state ?? null,
   };
 }
 
@@ -97,6 +198,7 @@ function presentOrder(order, store) {
     commissionKobo: order.commissionKobo,
     paystackFeeKobo: order.paystackFeeKobo,
     serviceFeeKobo: order.commissionKobo + order.paystackFeeKobo,
+    deliveryFeeKobo: order.deliveryFeeKobo ?? 0,
     totalKobo: order.totalKobo,
     status: presentStatus(order),
     settlement: presentSettlement(order),
@@ -108,7 +210,8 @@ function presentOrder(order, store) {
     confirmBy: order.confirmBy ?? null,
     receivedAt: order.receivedAt ?? null,
     confirmedAt: order.confirmedAt,
-    pickupCode: order.pickupCode ?? null,
+    byol: presentByol(order),
+    handoverVerifiedAt: order.handoverVerifiedAt ?? null,
     dispatch: order.dispatch ?? null,
     createdAt: order.createdAt,
     fulfillment: presentFulfillment(order.fulfillment),
@@ -129,6 +232,31 @@ function presentSettlement(order) {
   if (order.status === "confirmed" && order.transferReference) return "released";
   if (order.status === "paid" || order.status === "accepted") return "escrowed";
   return order.settlement || "none";
+}
+
+// What the buyer sees of a Velte firm's delivery. `deliveryCode` is the
+// buyer's to give the courier at the door, so it is BUYER-only (this feeds only
+// presentOrders) and appears only once the goods are actually out.
+function presentBuyerDelivery(order, job) {
+  if (!order.byol?.logisticsFirmId) return null;
+  const live = job?.active ? job : null;
+  const waitingForFirm =
+    !live && ["paid", "accepted"].includes(order.status) && !order.handoverVerifiedAt;
+  const out = live && ["picked_up", "in_transit"].includes(live.status) && order.status === "dispatched";
+  return {
+    status: live?.status ?? job?.status ?? "offered",
+    firmName: order.byol.courierName,
+    feeKobo: order.deliveryFeeKobo ?? 0,
+    // Set when the firm declined or let the offer lapse: the buyer is asked to pick another.
+    needsNewFirm: waitingForFirm,
+    lastOutcome: waitingForFirm ? (job?.status ?? null) : null,
+    offerExpiresAt: live?.status === "offered" ? (live.offerExpiresAt ?? null) : null,
+    acceptedAt: live?.acceptedAt ?? null,
+    pickedUpAt: live?.pickedUpAt ?? null,
+    inTransitAt: live?.inTransitAt ?? null,
+    deliveredAt: job?.deliveredAt ?? null,
+    deliveryCode: out ? deliveryCodeFor(order) : null,
+  };
 }
 
 async function presentOrders(orders) {
@@ -167,10 +295,67 @@ async function presentOrders(orders) {
       vendorReviewed.add(orderKey);
     }
   }
+  // Where to collect an in-person pickup. The vendor's street address is not
+  // public (store pages show only the state), so a buyer is told it only once
+  // they have paid and the vendor has accepted — buyer-only, like the PIN.
+  const pickupVendorIds = [
+    ...new Set(
+      orders
+        .filter((o) => o.byol?.courierKind === "self" && o.status === "accepted")
+        .map((o) => String(o.vendorId)),
+    ),
+  ];
+  const [pickupVendors, pickupStores] =
+    pickupVendorIds.length === 0
+      ? [[], []]
+      : await Promise.all([
+          User.find({ _id: { $in: pickupVendorIds } })
+            .select("phone company area state")
+            .lean(),
+          Store.find({ vendorId: { $in: pickupVendorIds } })
+            .select("vendorId whatsapp")
+            .lean(),
+        ]);
+  const pickupPoints = new Map(
+    pickupVendors.map((v) => {
+      const store = pickupStores.find((s) => String(s.vendorId) === String(v._id));
+      return [
+        String(v._id),
+        {
+          address: v.company?.location ?? null,
+          area: v.area ?? null,
+          state: v.state ?? v.company?.state ?? null,
+          phone: store?.whatsapp || v.company?.phone || v.phone || null,
+        },
+      ];
+    }),
+  );
+
+  // The delivery job behind each Velte-firm order — the latest one, which is
+  // the live job or, when the firm said no, the one that needs replacing.
+  const firmOrders = orders.filter((o) => o.byol?.logisticsFirmId);
+  const jobRows =
+    firmOrders.length === 0
+      ? []
+      : await DeliveryJob.find({ orderId: { $in: firmOrders.map((o) => o._id) } })
+          .sort({ createdAt: -1 })
+          .lean();
+  const latestJob = new Map();
+  for (const job of jobRows) {
+    if (!latestJob.has(String(job.orderId))) latestJob.set(String(job.orderId), job);
+  }
+
   return orders.map((order) => {
     const key = String(order._id);
     return {
       ...presentOrder(order, byVendor.get(String(order.vendorId))),
+      // Buyer-only (presentOrders feeds the buyer's own routes, never a vendor's).
+      pickupPin: buyerPickupPin(order),
+      delivery: presentBuyerDelivery(order, latestJob.get(key)),
+      pickupPoint:
+        order.byol?.courierKind === "self" && order.status === "accepted"
+          ? (pickupPoints.get(String(order.vendorId)) ?? null)
+          : null,
       vendorReviewed: vendorReviewed.has(key),
       productReviewedIds: [...(productReviewed.get(key) ?? [])],
     };
@@ -217,7 +402,7 @@ async function loadCheckoutableItems(lines) {
   }
 
   const vendorId = [...vendorIds][0];
-  const vendor = await User.findById(vendorId).select("+payout name company");
+  const vendor = await User.findById(vendorId).select("+payout name company state geo");
   if (!vendor) throw new AppError("That store no longer exists.", 404);
 
   for (const { product, quantity } of items) {
@@ -234,7 +419,7 @@ async function loadCheckoutableItems(lines) {
   return { vendor, items };
 }
 
-function quoteItems(items) {
+function quoteItems(items, deliveryFeeKobo = 0) {
   const quoted = items.map(({ product, quantity }) => {
     const unitPriceKobo = product.price;
     return {
@@ -247,10 +432,11 @@ function quoteItems(items) {
     };
   });
   const subtotalKobo = quoted.reduce((sum, item) => sum + item.lineTotalKobo, 0);
-  const charge = computeCharge(subtotalKobo / 100);
+  const charge = computeCharge(subtotalKobo / 100, deliveryFeeKobo / 100);
   return {
     items: quoted,
     subtotalKobo,
+    deliveryFeeKobo,
     commissionKobo: charge.commission * 100,
     paystackFeeKobo: charge.paystackFee * 100,
     totalKobo: charge.total * 100,
@@ -438,6 +624,23 @@ export async function validateCartAdd(req, res, next) {
   }
 }
 
+function parseCoords(input) {
+  const lat = Number(input?.lat);
+  const lng = Number(input?.lng);
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+}
+
+// The firm and fee for a cart that names a Velte delivery company, or null
+// when it does not. The one place a delivery is priced, shared by the quote
+// and by checkout so the two cannot disagree.
+async function priceDeliveryChoice({ byol, vendor, buyerState, buyerCoords }) {
+  const firmId = byol?.courierKind === "company" ? byol?.logisticsFirmId : null;
+  if (!firmId) return null;
+  const state = canonicalState(buyerState);
+  if (!state) throw new AppError("Choose the state this order is going to.", 400);
+  return quoteSingleFirm({ firmId, vendor, buyerState: state, buyerCoords });
+}
+
 // ── POST /api/cart/quote ─────────────────────────────────────────────────────
 // Body: { items: [{ productId, quantity }] }
 // Prices the cart without opening a Paystack session, so the drawer can
@@ -445,12 +648,32 @@ export async function validateCartAdd(req, res, next) {
 
 export async function quoteCart(req, res, next) {
   try {
-    const { items } = await loadCheckoutableItems(req.body?.items);
-    const quote = quoteItems(items);
+    const { vendor, items } = await loadCheckoutableItems(req.body?.items);
+
+    // With a Velte delivery company chosen, the quote includes its fee — and
+    // the Paystack gross-up on it — so the total the buyer sees here is the
+    // total they are charged. Priced by the same function checkout uses.
+    const delivery = await priceDeliveryChoice({
+      byol: req.body?.byol,
+      vendor,
+      buyerState: req.body?.fulfillment?.state,
+      buyerCoords: parseCoords(req.body?.fulfillment?.coords),
+    });
+    const quote = quoteItems(items, delivery?.quote.feeKobo ?? 0);
     res.json({
       success: true,
       data: {
         vendorId: String(items[0].product.vendorId),
+        deliveryFeeKobo: delivery?.quote.feeKobo ?? 0,
+        delivery: delivery
+          ? {
+              firmId: String(delivery.firm._id),
+              companyName: delivery.firm.companyName,
+              feeKobo: delivery.quote.feeKobo,
+              distanceKm: delivery.quote.distanceKm,
+              estimated: delivery.quote.estimated,
+            }
+          : null,
         items: quote.items.map((item) => ({
           productId: String(item.productId),
           name: item.name,
@@ -489,12 +712,56 @@ export async function checkoutCart(req, res, next) {
       );
     }
 
-    const fulfillment = parseFulfillment(req.body?.fulfillment);
+    const pickup = req.body?.byol?.courierKind === "self";
+    const fulfillment = parseFulfillment(req.body?.fulfillment, { pickup });
+    const byol = parseByol(req.body?.byol, fulfillment.name);
     const { vendor, items } = await loadCheckoutableItems(req.body?.items);
+
+    // A personal rider, or collecting in person, only works inside the
+    // vendor's state (and, for a rider, close by). Anything further goes
+    // through a logistics company. Re-checked here because the product page
+    // check is only advice — this is the one that counts.
+    if (byol?.courierKind === "personal" || byol?.courierKind === "self") {
+      const lat = Number(req.body?.fulfillment?.coords?.lat);
+      const lng = Number(req.body?.fulfillment?.coords?.lng);
+      const verdict = evaluateOwnLogistics({
+        vendor,
+        state: fulfillment.state,
+        coords: Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null,
+      });
+      const allowed =
+        byol.courierKind === "personal" ? verdict.personalRider : verdict.pickup;
+      if (!allowed) {
+        throw new AppError(verdict.reason, 400, { code: "delivery_not_allowed" });
+      }
+    }
     const store = await Store.findOne({ vendorId: vendor._id }).select(
       "name handle",
     );
-    const quote = quoteItems(items);
+
+    // A Velte delivery company: price it NOW from its own rates (never from
+    // the browser), and refuse if that no longer matches what the buyer saw.
+    const delivery = await priceDeliveryChoice({
+      byol,
+      vendor,
+      buyerState: fulfillment.state,
+      buyerCoords: parseCoords(req.body?.fulfillment?.coords),
+    });
+    if (delivery) {
+      if (!fulfillment.address) {
+        throw new AppError("Add the delivery address for your delivery company.", 400);
+      }
+      const expected = Number(req.body?.expectedDeliveryFeeKobo);
+      if (Number.isFinite(expected) && expected !== delivery.quote.feeKobo) {
+        throw new AppError(
+          "The delivery price changed. Check the new total and try again.",
+          409,
+          { code: "delivery_quote_changed", deliveryFeeKobo: delivery.quote.feeKobo },
+        );
+      }
+      byol.courierName = delivery.firm.companyName;
+    }
+    const quote = quoteItems(items, delivery?.quote.feeKobo ?? 0);
     const reference = `vcart_${crypto.randomBytes(12).toString("hex")}`;
     const callbackBase = frontendBase();
     const callbackUrl = callbackBase
@@ -514,6 +781,11 @@ export async function checkoutCart(req, res, next) {
       vendorName: store?.name || vendor.company?.name || vendor.name || null,
       storeHandle: store?.handle || null,
       fulfillment,
+      byol: byol ?? undefined,
+      deliveryFeeKobo: quote.deliveryFeeKobo,
+      deliveryRoute: delivery
+        ? { distanceKm: delivery.quote.distanceKm, estimated: delivery.quote.estimated }
+        : undefined,
       promoterBuyerId,
       advertId,
       items: quote.items,
@@ -639,6 +911,15 @@ export async function markOrderPaid(order, { recipientCode }) {
     console.error("[cart] vendor notify failed:", err.message);
   });
 
+  // A Velte delivery company was chosen: it now has a job to accept. Failing
+  // to open it must not undo a payment that already went through — the
+  // reassign flow lets the buyer recover an order that has no live job.
+  if (order.byol?.logisticsFirmId) {
+    await createJobForOrder(order).catch((err) => {
+      console.error(`[cart] couldn't open a delivery job for ${order._id}:`, err.message);
+    });
+  }
+
   return order;
 }
 
@@ -707,7 +988,12 @@ export async function verifyCartCheckout(req, res, next) {
       });
     }
 
-    res.json({ success: true, data: { order: presentOrder(order) } });
+    res.json({
+      success: true,
+      data: {
+        order: { ...presentOrder(order), pickupPin: buyerPickupPin(order) },
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -771,12 +1057,22 @@ export async function markOrderReceived(req, res, next) {
     if (!order || String(order.buyerId) !== String(buyerId)) {
       throw new AppError("Order not found.", 404);
     }
-    if (order.status !== "delivered" && order.status !== "received") {
+    // A BYOL order never reaches "delivered": the vendor only hands it to the
+    // buyer's own courier (PIN), so the buyer's confirmation is the delivery
+    // proof and is accepted while it is still "dispatched".
+    const byolInTransit =
+      order.status === "dispatched" && Boolean(order.byol?.courierKind);
+    if (
+      order.status !== "delivered" &&
+      order.status !== "received" &&
+      !byolInTransit
+    ) {
       throw new AppError("Confirm receipt after the order is delivered.", 409);
     }
     if (order.settlement === "frozen" || order.status === "disputed") {
       throw new AppError("This order is paused while a dispute is open.", 409);
     }
+    if (byolInTransit) order.deliveredAt = order.deliveredAt ?? new Date();
     order.status = "received";
     order.receivedAt = order.receivedAt ?? new Date();
     await order.save();
@@ -856,3 +1152,44 @@ export async function disputeOrder(req, res, next) {
 }
 
 export { presentOrder };
+
+// ── GET /api/cart/orders/:id/delivery/options ───────────────────────────────
+// When the delivery company the buyer picked declined (or never answered):
+// the other Velte companies that can take it for what has already been paid.
+
+async function ownOrderOr404(req) {
+  const buyerId = req.buyer?.buyerId;
+  if (!buyerId) throw new AppError("Not authenticated.", 401);
+  if (!mongoose.isValidObjectId(req.params.id)) throw new AppError("Order not found.", 404);
+  const order = await Order.findById(req.params.id);
+  if (!order || String(order.buyerId) !== String(buyerId)) {
+    throw new AppError("Order not found.", 404);
+  }
+  return order;
+}
+
+export async function deliveryOptions(req, res, next) {
+  try {
+    const order = await ownOrderOr404(req);
+    const { options } = await reassignableOptions(order);
+    res.json({ success: true, data: { options, paidFeeKobo: order.deliveryFeeKobo ?? 0 } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── POST /api/cart/orders/:id/delivery/reassign  { logisticsFirmId } ────────
+export async function reassignOrderDelivery(req, res, next) {
+  try {
+    const order = await ownOrderOr404(req);
+    const firmId = req.body?.logisticsFirmId;
+    if (!mongoose.isValidObjectId(firmId)) {
+      throw new AppError("Choose a delivery company.", 400);
+    }
+    const updated = await reassignDelivery(order, firmId);
+    const [presented] = await presentOrders([updated]);
+    res.json({ success: true, data: { order: presented } });
+  } catch (err) {
+    next(err);
+  }
+}

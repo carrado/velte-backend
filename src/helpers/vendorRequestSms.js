@@ -23,7 +23,7 @@ const SMS_HARD_CAP = 160;
  *  description is the buyer's own free text, so it is folded down to plain
  *  GSM-safe ASCII before it goes anywhere near the message. The GSM
  *  extension characters ([]{}\^~|`) are dropped too — each costs two. */
-function toGsmSafe(text) {
+export function toGsmSafe(text) {
   return text
     .replace(/₦\s*/g, "NGN ")
     .replace(/[‘’‚′]/g, "'")

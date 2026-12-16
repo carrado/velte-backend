@@ -182,6 +182,14 @@ const userSchema = new mongoose.Schema({
     type: [String],
     default: [],
   },
+  // How many Buyer Requests a basic vendor has been delivered this Lagos
+  // month. Enterprise vendors are never counted — they receive every related
+  // request. `month` is "YYYY-MM"; a different month starts the count over.
+  // Claimed in requestDelivery.service.js before the vendor is notified.
+  requestInbox: {
+    month: { type: String, default: null },
+    count: { type: Number, default: 0 },
+  },
   description: {
     type: String,
     default: '',

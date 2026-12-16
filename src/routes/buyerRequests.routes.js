@@ -5,9 +5,24 @@ import { requireEntitlement } from "../services/tier.service.js";
 import {
   createRequest,
   listMyRequests,
+  sectorAvailable,
 } from "../controllers/buyerRequests/buyerRequests.controller.js";
 
 const router = express.Router();
+
+// Before the auth wall. Search calls this with no buyer session of its own
+// to decide whether an empty result may offer "want me to reach out?".
+const sectorProbeLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many sector checks. Please wait a moment.",
+  },
+});
+router.post("/sector-available", sectorProbeLimiter, sectorAvailable);
 
 // EITHER session, not buyer-only (2026-09-27, explicit product direction).
 //

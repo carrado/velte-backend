@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
 
+import { realtimeSignal } from "../utils/realtime.js";
+
 const gigApplicationSchema = new mongoose.Schema(
   {
     gigId: {
@@ -30,6 +32,36 @@ const gigApplicationSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    experience: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 800,
+    },
+    approach: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 1500,
+    },
+    portfolioLinks: {
+      type: [String],
+      default: [],
+    },
+    portfolioImages: {
+      type: [String],
+      default: [],
+    },
+    startWhen: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 80,
+    },
+    canAttend: {
+      type: Boolean,
+      default: null,
+    },
     status: {
       type: String,
       enum: ["pending", "accepted", "rejected", "submitted", "completed"],
@@ -41,6 +73,12 @@ const gigApplicationSchema = new mongoose.Schema(
       photos: { type: [String], default: [] },
       links: { type: [String], default: [] },
       submittedAt: { type: Date, default: null },
+    },
+    // Set when the vendor cancels a proof. Cleared when the buyer sends
+    // another one. An empty reason means there is no current cancellation.
+    proofRejection: {
+      reason: { type: String, default: "", trim: true, maxlength: 1000 },
+      rejectedAt: { type: Date, default: null },
     },
     payoutKobo: {
       type: Number,
@@ -59,6 +97,13 @@ const gigApplicationSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
+
+// A new or changed proposal changes the gig page it belongs to.
+gigApplicationSchema.plugin(realtimeSignal, {
+  entity: "gig",
+  idOf: (doc) => doc?.gigId,
+  queries: false,
+});
 
 gigApplicationSchema.index({ gigId: 1, buyerId: 1 }, { unique: true });
 

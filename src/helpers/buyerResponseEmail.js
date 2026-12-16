@@ -98,7 +98,7 @@ export async function sendBuyerResponseEmail({
         : "";
 
     const link = clientUrl
-      ? `${String(clientUrl).replace(/\/+$/, "")}/chat/requests`
+      ? `${String(clientUrl).replace(/\/+$/, "")}/requests`
       : null;
 
     const html = `

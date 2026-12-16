@@ -1,9 +1,7 @@
 import { AppError } from "../../middleware/errorHandler.js";
 import Review from "../../models/Review.model.js";
-import VendorValidation from "../../models/VendorValidation.model.js";
 import PlatformDispute from "../../models/PlatformDispute.model.js";
 import Order from "../../models/Order.model.js";
-import SavedSearch from "../../models/SavedSearch.model.js";
 import CommunityPost from "../../models/CommunityPost.model.js";
 import Wallet from "../../models/Wallet.model.js";
 import { resolveTier } from "../../services/tier.service.js";
@@ -133,73 +131,6 @@ export async function listVendorReviews(req, res, next) {
   }
 }
 
-export async function createValidation(req, res, next) {
-  try {
-    if (req.actor?.type !== "buyer") throw new AppError("Sign in as a buyer.", 401);
-    const tier = await tierOf(req);
-    if (!can(tier, "validate_vendor")) {
-      throw new AppError("Vendor checks are part of Buyer Premium.", 403, {
-        code: "upgrade_required",
-        capability: "validate_vendor",
-      });
-    }
-
-    const {
-      vendorId,
-      photos = [],
-      geo,
-      accuracyMeters,
-      storeStatus = "open_trading",
-      stockLevel = "well_stocked",
-      merchantContactPerson,
-      visited = true,
-      stockSeen = true,
-      addressMatched = true,
-      note = "",
-    } = req.body ?? {};
-
-    if (!vendorId) {
-      throw new AppError("Vendor ID is required for verification.", 400);
-    }
-
-    const row = await VendorValidation.create({
-      buyerId: req.actor.id,
-      vendorId,
-      photos: Array.isArray(photos) ? photos.slice(0, 5) : [],
-      ...(Array.isArray(geo?.coordinates) && geo.coordinates.length === 2
-        ? { geo: { type: "Point", coordinates: geo.coordinates } }
-        : {}),
-      accuracyMeters: typeof accuracyMeters === "number" ? accuracyMeters : null,
-      storeStatus: ["open_trading", "closed_temporarily", "relocated", "not_found"].includes(storeStatus)
-        ? storeStatus
-        : "open_trading",
-      stockLevel: ["well_stocked", "low_stock", "no_stock"].includes(stockLevel)
-        ? stockLevel
-        : "well_stocked",
-      merchantContactPerson: typeof merchantContactPerson === "string" ? merchantContactPerson.slice(0, 100) : null,
-      visited: Boolean(visited),
-      stockSeen: Boolean(stockSeen),
-      addressMatched: Boolean(addressMatched),
-      note: typeof note === "string" ? note.slice(0, 600) : "",
-      rewardKobo: 50000, // ₦500 Proof-of-work reward
-      rewardCredited: true,
-      status: "approved",
-    });
-
-    res.json({
-      success: true,
-      data: {
-        id: String(row._id),
-        rewardKobo: row.rewardKobo,
-        rewardNaira: row.rewardKobo / 100,
-        message: "Verification proof submitted successfully. ₦500 PoW reward recorded.",
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-}
-
 export async function openDispute(req, res, next) {
   try {
     if (!req.actor) throw new AppError("Not authenticated.", 401);
@@ -212,38 +143,6 @@ export async function openDispute(req, res, next) {
       detail,
     });
     res.json({ success: true, data: { id: String(row._id), status: "open" } });
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function saveSearch(req, res, next) {
-  try {
-    if (req.actor?.type !== "buyer") throw new AppError("Sign in as a buyer.", 401);
-    const query = typeof req.body?.query === "string" ? req.body.query.trim() : "";
-    if (query.length < 2) throw new AppError("Enter what you want to keep.", 400);
-    await SavedSearch.updateOne(
-      { buyerId: req.actor.id, query },
-      { $setOnInsert: { buyerId: req.actor.id, query } },
-      { upsert: true },
-    );
-    res.json({ success: true, data: { saved: true } });
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function listSavedSearches(req, res, next) {
-  try {
-    if (req.actor?.type !== "buyer") throw new AppError("Sign in as a buyer.", 401);
-    const rows = await SavedSearch.find({ buyerId: req.actor.id })
-      .sort({ createdAt: -1 })
-      .limit(30)
-      .lean();
-    res.json({
-      success: true,
-      data: { searches: rows.map((row) => ({ id: String(row._id), query: row.query })) },
-    });
   } catch (err) {
     next(err);
   }

@@ -45,7 +45,6 @@ export const CAPABILITIES = {
   // Buyer Premium
   switch_to_vendor: ["buyer_premium"],
   onboard_vendors: ["buyer_premium"],
-  validate_vendor: ["buyer_premium"],
   // Order-backed reviews — any signed-up buyer who completed the order.
   review_vendor: BUYERS,
   review_product: BUYERS,

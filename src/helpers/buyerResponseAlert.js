@@ -89,7 +89,7 @@ export async function notifyBuyerOfResponses({
       // request reuses it. A failed mint just means the linkless wording.
       const link = await smsShortLink(
         `buyer-requests:${request._id}`,
-        "/chat/requests",
+        "/requests",
       ).catch(() => null);
       await sendSms(
         buyer.phone,

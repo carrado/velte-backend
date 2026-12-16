@@ -7,6 +7,7 @@ import {
   logout,
 } from "../controllers/buyerAuth/buyerAuth.controller.js";
 import { firebaseSignIn } from "../controllers/buyerAuth/firebaseAuth.controller.js";
+import { getMyBuyerReferrals } from "../controllers/buyerAuth/buyerReferrals.controller.js";
 import {
   verifyBuyerAuth,
   attachBuyerIfPresent,
@@ -85,6 +86,7 @@ router.post(
 router.post("/request-otp", otpRequestLimiter, resolveActor, requestOtp);
 router.post("/verify-otp", otpVerifyLimiter, resolveActor, verifyOtp);
 router.get("/me", verifyBuyerAuth, me);
+router.get("/referrals", verifyBuyerAuth, getMyBuyerReferrals);
 router.post("/logout", logout);
 
 export default router;

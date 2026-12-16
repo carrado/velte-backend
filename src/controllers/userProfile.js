@@ -3,6 +3,7 @@ import User from "../models/Users.js";
 import Buyer from "../models/Buyer.model.js";
 import PlatformSubscription from "../models/PlatformSubscription.model.js";
 import { resolveTier } from "../services/tier.service.js";
+import { presentPayout } from "../utils/payoutPresenter.js";
 
 // GET /auth/me — "the single auth API" (2026-09-16). Used to be vendor-only,
 // gated by verifyAuth (see routes/auth.js's own comment on why that's gone
@@ -50,8 +51,10 @@ export const profile = async (req, res, next) => {
       // JWT carries `userId` and no `type` claim, which is what stops a
       // buyer token being replayed here.
       if (decoded?.userId && decoded.type !== "buyer") {
+        // `+payout` is selected only so the masked summary can ride the
+        // session; the raw sub-document is replaced below, never returned.
         const user = await User.findById(decoded.userId).select(
-          "-password -emailOtp -changePasswordOtp",
+          "-password -emailOtp -changePasswordOtp +payout",
         );
         if (!user) {
           vendorError = { status: 404, message: "User not found" };
@@ -78,6 +81,9 @@ export const profile = async (req, res, next) => {
           delete rawVendor.requestPendingPhone;
           delete rawVendor.requestPhone;
           delete rawVendor.paystackSubaccount;
+          // Masked bank summary, or null when none is on file. Replaces the
+          // raw sub-document (account number, recipient code).
+          rawVendor.payout = presentPayout(user.payout);
           delete rawVendor.blockReason;
           delete rawVendor.__v;
           if (rawVendor.verification) {
@@ -112,7 +118,7 @@ export const profile = async (req, res, next) => {
         if (!isJwtError(err)) throw err;
       }
       if (decoded?.type === "buyer" && decoded.buyerId) {
-        const rawBuyer = await Buyer.findById(decoded.buyerId);
+        const rawBuyer = await Buyer.findById(decoded.buyerId).select("+payout");
         if (rawBuyer) {
           const tier = await resolveTier({ id: rawBuyer._id, type: "buyer" });
           const sub = await PlatformSubscription.findOne({
@@ -127,6 +133,8 @@ export const profile = async (req, res, next) => {
           const cleanBuyer = rawBuyer.toObject();
           delete cleanBuyer.__v;
           delete cleanBuyer.blockReason;
+          // Same masked summary as the vendor: null when none is on file.
+          cleanBuyer.payout = presentPayout(rawBuyer.payout);
 
           buyer = {
             ...cleanBuyer,

@@ -38,7 +38,7 @@ async function pushAcceptToBuyer(request, vendorId, quote) {
         type: "buyer-request",
         title: `${who} sent you an offer${price}`,
         body: `For your request: ${preview} Tap to compare and pick one.`,
-        url: "/chat/requests",
+        url: "/requests",
         // Per request, so several accepts on one request stack into a single
         // OS notification rather than a pile — the latest one wins.
         tag: `buyer-request-${request._id}`,

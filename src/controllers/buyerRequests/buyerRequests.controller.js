@@ -5,6 +5,11 @@ import User from "../../models/Users.js";
 import Store from "../../models/Store.model.js";
 import { AppError } from "../../middleware/errorHandler.js";
 import { matchBuyerRequestToVendors } from "../../services/matchingClient.service.js";
+import {
+  hasDeliverableVendor,
+  vendorIdsForQuery,
+  vendorsToNotify,
+} from "../../services/requestDelivery.service.js";
 import { sendSms } from "../../services/sendchamp.service.js";
 import { notifyUser } from "../../services/pushNotification.service.js";
 import { textMatchedVendors } from "../../helpers/vendorRequestSms.js";
@@ -186,9 +191,29 @@ export async function createRequest(req, res, next) {
         }),
       ),
     );
-    const matchedVendorIds = [...new Set(matchLists.flat())];
+    // Semantic hits first, then vendors who only tagged the sector and never
+    // listed this exact product or service. Sector matching uses the short
+    // term the offer was made on — the long vendor-facing description
+    // mentions too many incidental words and would pull unrelated sectors.
+    // A vendor's own request stays excluded from both lists.
+    const excludeVendorId = actor.type === "vendor" ? actor.id : undefined;
+    const sectorTerm =
+      typeof matchQuery === "string" && matchQuery.trim()
+        ? matchQuery.trim()
+        : description.trim();
+    const sectorVendorIds = await vendorIdsForQuery(sectorTerm, {
+      excludeVendorId,
+    });
+    const matchedVendorIds = [
+      ...new Set([...matchLists.flat(), ...sectorVendorIds]),
+    ];
 
-    if (matchedVendorIds.length === 0) {
+    // Enterprise vendors receive every related request. A basic vendor
+    // receives 5 per Lagos month; anyone already at that cap is left off
+    // this request rather than shown one they were not allowed to get.
+    const deliverableVendorIds = await vendorsToNotify(matchedVendorIds);
+
+    if (deliverableVendorIds.length === 0) {
       return res.status(200).json({ success: true, data: { created: false } });
     }
 
@@ -204,7 +229,7 @@ export async function createRequest(req, res, next) {
       budgetKobo: budget,
       imageUrl: typeof imageUrl === "string" ? imageUrl : null,
       ...(geo && { location: geo }),
-      matchedVendorIds,
+      matchedVendorIds: deliverableVendorIds,
     });
 
     // The alternate number was proven for THIS request only — see Users.js's
@@ -243,7 +268,7 @@ export async function createRequest(req, res, next) {
 
     // Every matched vendor also gets an SMS with a short link to this
     // request — see helpers/vendorRequestSms.js for why, and its trade-offs.
-    textMatchedVendors({ request, vendorIds: matchedVendorIds }).catch(
+    textMatchedVendors({ request, vendorIds: deliverableVendorIds }).catch(
       (err) => {
         console.error(
           `[buyerRequests] vendor SMS batch failed for request ${request._id}:`,
@@ -252,7 +277,7 @@ export async function createRequest(req, res, next) {
       },
     );
 
-    for (const vendorId of matchedVendorIds) {
+    for (const vendorId of deliverableVendorIds) {
       notifyUser(vendorId, {
         type: "buyer-request",
         title: "New Buyer Request",
@@ -277,6 +302,29 @@ export async function createRequest(req, res, next) {
         request: { ...request.toObject(), id: String(request._id) },
       },
     });
+  } catch (err) {
+    next(err instanceof AppError ? err : new AppError(err.message, 500));
+  }
+}
+
+// ── POST /api/buyer-requests/sector-available ───────────────────────────────
+// Unauthenticated on purpose: the search route calls it while deciding
+// whether an empty product or service search may offer a Buyer Request.
+// Returns only a boolean. Vendor ids stay on the server, and no monthly
+// slot is consumed — that happens when the request is actually created.
+export async function sectorAvailable(req, res, next) {
+  try {
+    const query = typeof req.body?.query === "string" ? req.body.query.trim() : "";
+    if (!query) {
+      return next(new AppError("A query is required.", 400));
+    }
+    const excludeVendorId =
+      typeof req.body?.excludeVendorId === "string"
+        ? req.body.excludeVendorId
+        : undefined;
+    const vendorIds = await vendorIdsForQuery(query, { excludeVendorId });
+    const available = await hasDeliverableVendor(vendorIds);
+    res.json({ success: true, data: { available } });
   } catch (err) {
     next(err instanceof AppError ? err : new AppError(err.message, 500));
   }

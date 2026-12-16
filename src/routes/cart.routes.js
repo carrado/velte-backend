@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import rateLimit from "express-rate-limit";
 import { verifyBuyerAuth } from "../middleware/buyerAuth.js";
 import {
@@ -10,6 +10,8 @@ import {
   getBuyerOrder,
   markOrderReceived,
   disputeOrder,
+  deliveryOptions,
+  reassignOrderDelivery,
 } from "../controllers/cart/cart.controller.js";
 
 const router = express.Router();
@@ -35,5 +37,8 @@ router.get("/orders", listBuyerOrders);
 router.get("/orders/:id", getBuyerOrder);
 router.post("/orders/:id/received", markOrderReceived);
 router.post("/orders/:id/dispute", disputeOrder);
+router.get("/orders/:id/delivery/options", deliveryOptions);
+router.post("/orders/:id/delivery/reassign", reassignOrderDelivery);
 
 export default router;
+

@@ -6,6 +6,7 @@ import {
   confirmVendorOrder,
   dispatchVendorOrder,
   deliverVendorOrder,
+  handoverVendorOrder,
 } from "../controllers/orders/vendorOrders.controller.js";
 
 const router = express.Router();
@@ -18,5 +19,6 @@ router.post("/:id/confirm", confirmVendorOrder);
 router.post("/:id/accept", confirmVendorOrder);
 router.post("/:id/dispatch", dispatchVendorOrder);
 router.post("/:id/deliver", deliverVendorOrder);
+router.post("/:id/handover", handoverVendorOrder);
 
 export default router;

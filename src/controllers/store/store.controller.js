@@ -1076,24 +1076,30 @@ async function buildPublicProductPayload(product, req) {
   const store = await Store.findOne({ vendorId: product.vendorId });
   if (!store) throw new AppError("Store not found.", 404);
 
-  const [user, productRatingRows, vendorRatings] = await Promise.all([
-    User.findById(store.vendorId).select(
-      "avatar state country verification hiddenFromSearch isBlocked +payout",
-    ),
-    Review.aggregate([
-      { $match: { kind: "product", productId: product._id } },
-      { $group: { _id: "$rating", count: { $sum: 1 } } },
-    ]),
-    Review.aggregate([
-      {
-        $match: {
-          vendorId: store.vendorId,
-          $or: [{ kind: "vendor" }, { kind: { $exists: false } }],
+  const [user, productRatingRows, vendorRatings, vendorTier] =
+    await Promise.all([
+      User.findById(store.vendorId).select(
+        "avatar state country verification hiddenFromSearch isBlocked +payout",
+      ),
+      Review.aggregate([
+        { $match: { kind: "product", productId: product._id } },
+        { $group: { _id: "$rating", count: { $sum: 1 } } },
+      ]),
+      Review.aggregate([
+        {
+          $match: {
+            vendorId: store.vendorId,
+            $or: [{ kind: "vendor" }, { kind: { $exists: false } }],
+          },
         },
-      },
-      { $group: { _id: "$rating", count: { $sum: 1 } } },
-    ]),
-  ]);
+        { $group: { _id: "$rating", count: { $sum: 1 } } },
+      ]),
+      // Same source as getPublicStore — User/Store have no denormalised tier;
+      // enterprise lives on PlatformSubscription.
+      resolveTier({ id: store.vendorId, type: "vendor" }).catch(
+        () => "vendor_basic",
+      ),
+    ]);
 
   if (!user || user.hiddenFromSearch || user.isBlocked) {
     throw new AppError("Product not found.", 404);
@@ -1109,7 +1115,6 @@ async function buildPublicProductPayload(product, req) {
   const state = user.state?.trim() || null;
   const country = user.country?.trim() || "Nigeria";
 
-  const vendorTier = user?.tier || store?.tier || "vendor_free";
   const isEnterprise = vendorTier === "vendor_enterprise";
 
   return {

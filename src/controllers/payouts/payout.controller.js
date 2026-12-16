@@ -14,6 +14,7 @@
 
 import User from "../../models/Users.js";
 import { AppError } from "../../middleware/errorHandler.js";
+import { presentPayout } from "../../utils/payoutPresenter.js";
 import {
   listBanks,
   resolveAccountNumber,
@@ -34,20 +35,6 @@ async function getCachedBanks() {
   return banksCache;
 }
 
-// What the vendor's own dashboard gets back. The full account number is never
-// returned once stored — the vendor already knows it, and anything that reads
-// a user shouldn't be handed one.
-function presentPayout(payout) {
-  if (!payout?.recipientCode) return null;
-  return {
-    bankCode: payout.bankCode,
-    bankName: payout.bankName,
-    accountNumberMasked: `******${String(payout.accountNumber).slice(-4)}`,
-    accountName: payout.accountName,
-    verifiedAt: payout.verifiedAt,
-  };
-}
-
 // ── GET /api/payouts/banks ───────────────────────────────────────────────────
 
 export async function getBanks(req, res, next) {
@@ -58,18 +45,8 @@ export async function getBanks(req, res, next) {
   }
 }
 
-// ── GET /api/payouts ─────────────────────────────────────────────────────────
-
-export async function getPayoutAccount(req, res, next) {
-  try {
-    const user = await User.findById(req.user.userId).select("+payout");
-    if (!user) throw new AppError("User not found.", 404);
-
-    res.json({ success: true, data: { payout: presentPayout(user.payout) } });
-  } catch (err) {
-    next(err);
-  }
-}
+// The saved account is read from the session payload (`GET /auth/me` →
+// `vendor.payout`), so there is no GET here.
 
 // ── POST /api/payouts/resolve ────────────────────────────────────────────────
 // Name-only preview so the vendor can confirm the account BEFORE anything is

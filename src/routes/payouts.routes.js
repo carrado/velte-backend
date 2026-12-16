@@ -3,7 +3,6 @@ import rateLimit from "express-rate-limit";
 import { verifyAuth } from "../middleware/auth.js";
 import {
   getBanks,
-  getPayoutAccount,
   resolveAccount,
   savePayoutAccount,
   removePayoutAccount,
@@ -41,7 +40,6 @@ const resolveLimiter = rateLimit({
 });
 
 router.get("/banks", getBanks);
-router.get("/", getPayoutAccount);
 router.post("/resolve", resolveLimiter, resolveAccount);
 router.post("/", saveLimiter, savePayoutAccount);
 router.delete("/", removePayoutAccount);

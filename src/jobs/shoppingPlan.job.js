@@ -646,7 +646,7 @@ async function runMonitoringCycle(plan, now) {
                     ? "Shopping Plan Update — deadline approaching"
                     : "Shopping Plan Update",
                 body,
-                url: `/chat/shopping-plan/${plan._id}`,
+                url: `/shopping-plan/${plan._id}`,
                 metadata: { planId: plan._id.toString(), cycleId: cycle.cycleId },
               },
             );
@@ -714,7 +714,7 @@ async function notifyPlanExpired(plan) {
           type: "shopping-plan-digest",
           title: "Shopping Plan Expired",
           body,
-          url: `/chat/shopping-plan/${plan._id}`,
+          url: `/shopping-plan/${plan._id}`,
           metadata: { planId: plan._id.toString() },
         },
       );

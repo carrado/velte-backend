@@ -1,6 +1,7 @@
 import webpush from 'web-push';
 import PushSubscription from '../models/PushSubscription.model.js';
 import Notification from '../models/Notification.model.js';
+import { emitNotification } from '../utils/realtime.js';
 
 // A 401/403 is usually a VAPID key mismatch, but it can also be a transient server
 // misconfig (wrong key deployed briefly). So don't delete on the first one — only
@@ -95,6 +96,8 @@ async function notifyUserInternal(userId, ownerType, payload) {
 
   // Save in-app notification (always, regardless of push subscriptions or VAPID).
   await Notification.create({ userId, ownerType, title, body, url, tag, type, metadata });
+  // Tell any open session of this account so the bell updates now.
+  emitNotification(userId);
 
   // Web-push is best-effort and needs valid VAPID config; the in-app bell above
   // is the guaranteed channel.

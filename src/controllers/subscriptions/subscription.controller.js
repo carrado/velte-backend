@@ -83,6 +83,11 @@ async function processWebhookEvent(event) {
         await fulfillCartCharge(data);
         break;
       }
+      if (data.metadata?.type === "gig_escrow") {
+        const { markGigFunded } = await import("../../services/gigEscrow.service.js");
+        await markGigFunded(data);
+        break;
+      }
       // Wallet top-ups are the only remaining untyped charge.success source —
       // card top-up (our metadata) or a DVA bank-transfer credit (no metadata,
       // identified by customer_code instead). creditWalletFromCharge branches
@@ -95,6 +100,17 @@ async function processWebhookEvent(event) {
     case "transfer.failed":
     case "transfer.reversed": {
       const reference = data.reference;
+      // A logistics firm's delivery fee — its own transfer, its own reference.
+      if (typeof reference === "string" && reference.startsWith("dpay_")) {
+        const { applyTransferEvent } = await import("../../services/deliveryJobs.service.js");
+        await applyTransferEvent(reference, eventType);
+        break;
+      }
+      if (typeof reference === "string" && reference.startsWith("gigpay_")) {
+        const { applyGigTransferEvent } = await import("../../services/gigEscrow.service.js");
+        await applyGigTransferEvent(reference, eventType);
+        break;
+      }
       if (typeof reference !== "string" || !reference.startsWith("vpay_")) {
         break;
       }

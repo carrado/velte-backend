@@ -6,9 +6,22 @@ import GigApplication from "../../models/GigApplication.model.js";
 import Store from "../../models/Store.model.js";
 import User from "../../models/Users.js";
 import Buyer from "../../models/Buyer.model.js";
-import Credits from "../../models/Credits.model.js";
 import { notifyOwner, notifyUser } from "../../services/pushNotification.service.js";
 import { AppError } from "../../middleware/errorHandler.js";
+import { actingVendorId } from "../../utils/actingVendor.js";
+import {
+  quoteGigBounty,
+  startGigFunding,
+  confirmGigFunding,
+  releaseGigPayout,
+  refundOpenGig,
+} from "../../services/gigEscrow.service.js";
+
+function publicProofRejection(value) {
+  const reason = typeof value?.reason === "string" ? value.reason.trim() : "";
+  if (!reason) return null;
+  return { reason, rejectedAt: value.rejectedAt || null };
+}
 
 /**
  * List all live gigs available on the platform
@@ -16,7 +29,10 @@ import { AppError } from "../../middleware/errorHandler.js";
 export async function listGigs(req, res, next) {
   try {
     const { category, workMode, search } = req.query;
-    const filter = { status: { $in: ["open", "assigned"] } };
+    const filter = {
+      status: { $in: ["open", "assigned"] },
+      "escrow.status": "funded",
+    };
 
     if (category && category !== "all") {
       filter.category = category;
@@ -94,6 +110,8 @@ export async function listGigs(req, res, next) {
         milestones: g.milestones,
         deadline: g.deadline,
         requiredSkills: g.requiredSkills,
+        proposalAsks: g.proposalAsks || null,
+        proofAsks: g.proofAsks || null,
         status: g.status,
         applicantCount: g.applicantCount || 0,
         imageUrl: g.imageUrl || store?.avatar || user?.avatar || null,
@@ -144,13 +162,7 @@ export async function getGigDetails(req, res, next) {
 
     // If caller is the vendor who owns this gig, load all applicant proposals
     let applications = null;
-    let vendorActorId = req.actor?.type === "vendor" ? req.actor.id : null;
-    if (!vendorActorId && req.cookies?.auth_token) {
-      try {
-        const decoded = jwt.verify(req.cookies.auth_token, process.env.JWT_SECRET);
-        if (decoded.userId && decoded.type !== "buyer") vendorActorId = decoded.userId;
-      } catch {}
-    }
+    const vendorActorId = await actingVendorId(req);
 
     if (vendorActorId && String(gig.vendorId) === String(vendorActorId)) {
       const apps = await GigApplication.find({ gigId: gig._id })
@@ -158,20 +170,31 @@ export async function getGigDetails(req, res, next) {
         .lean();
       const buyerIds = apps.map((a) => a.buyerId);
       const buyers = await Buyer.find({ _id: { $in: buyerIds } })
-        .select("name email phone avatar tier")
+        .select("name avatar")
         .lean();
       const buyerMap = new Map(buyers.map((b) => [String(b._id), b]));
-      applications = apps.map((a) => ({
+      applications = apps.map((a) => {
+        const buyer = buyerMap.get(String(a.buyerId));
+        return {
         id: String(a._id),
         buyerId: String(a.buyerId),
-        buyer: buyerMap.get(String(a.buyerId)) || null,
+        buyerName: buyer?.name?.trim() || "Buyer",
+        buyerAvatar: buyer?.avatar || null,
         pitch: a.pitch,
         proposedDuration: a.proposedDuration,
-        contactPhone: a.contactPhone,
+        contactPhone: a.phone || null,
+        experience: a.experience || "",
+        approach: a.approach || "",
+        portfolioLinks: Array.isArray(a.portfolioLinks) ? a.portfolioLinks : [],
+        portfolioImages: Array.isArray(a.portfolioImages) ? a.portfolioImages : [],
+        startWhen: a.startWhen || "",
+        canAttend: a.canAttend ?? null,
         status: a.status,
         submissionProof: a.submissionProof,
+        proofRejection: publicProofRejection(a.proofRejection),
         createdAt: a.createdAt,
-      }));
+      };
+      });
     }
 
     res.json({
@@ -188,6 +211,8 @@ export async function getGigDetails(req, res, next) {
         milestones: gig.milestones,
         deadline: gig.deadline,
         requiredSkills: gig.requiredSkills,
+        proposalAsks: gig.proposalAsks || null,
+        proofAsks: gig.proofAsks || null,
         status: gig.status,
         applicantCount: gig.applicantCount || 0,
         imageUrl: gig.imageUrl || store?.avatar || user?.avatar || null,
@@ -220,6 +245,138 @@ export async function getGigDetails(req, res, next) {
   }
 }
 
+// Photos a proposal must include. The vendor picks the number per gig, up to
+// the ceiling; gigs made before the setting existed use the default.
+const DEFAULT_PORTFOLIO_IMAGES = 5;
+const MAX_PORTFOLIO_IMAGES = 10;
+const DEFAULT_PROOF_PHOTOS = 1;
+const MAX_PROOF_PHOTOS = 10;
+
+function readProposalAsk(raw, label) {
+  const enabled = Boolean(raw?.enabled);
+  const instruction =
+    typeof raw?.instruction === "string" ? raw.instruction.trim().slice(0, 300) : "";
+  if (enabled && instruction.length < 5) {
+    throw new AppError(`Say what ${label} should include.`, 400);
+  }
+  return { enabled, instruction: enabled ? instruction : "" };
+}
+
+function readProposalAsks(proposalAsks) {
+  const format = proposalAsks?.portfolio?.format === "image" ? "image" : "link";
+  if (
+    proposalAsks?.portfolio?.enabled &&
+    proposalAsks?.portfolio?.format &&
+    proposalAsks.portfolio.format !== "link" &&
+    proposalAsks.portfolio.format !== "image"
+  ) {
+    throw new AppError("Choose whether past work is a link or a photo.", 400);
+  }
+  const rawMax = proposalAsks?.portfolio?.maxImages;
+  let maxImages = DEFAULT_PORTFOLIO_IMAGES;
+  if (rawMax !== undefined && rawMax !== null && rawMax !== "") {
+    maxImages = Number(rawMax);
+    if (
+      proposalAsks?.portfolio?.enabled &&
+      format === "image" &&
+      (!Number.isInteger(maxImages) ||
+        maxImages < 1 ||
+        maxImages > MAX_PORTFOLIO_IMAGES)
+    ) {
+      throw new AppError(
+        `Choose between 1 and ${MAX_PORTFOLIO_IMAGES} photos.`,
+        400,
+      );
+    }
+    if (!Number.isInteger(maxImages) || maxImages < 1 || maxImages > MAX_PORTFOLIO_IMAGES) {
+      maxImages = DEFAULT_PORTFOLIO_IMAGES;
+    }
+  }
+  return {
+    experience: readProposalAsk(proposalAsks?.experience, "relevant experience"),
+    portfolio: {
+      ...readProposalAsk(proposalAsks?.portfolio, "past work"),
+      format,
+      maxImages,
+    },
+  };
+}
+
+function readProofAsks(raw) {
+  const photosEnabled = Boolean(raw?.photos?.enabled);
+  const linkEnabled = Boolean(raw?.link?.enabled);
+  let maxImages = DEFAULT_PROOF_PHOTOS;
+  if (photosEnabled) {
+    maxImages = Number(raw?.photos?.maxImages);
+    if (
+      !Number.isInteger(maxImages) ||
+      maxImages < 1 ||
+      maxImages > MAX_PROOF_PHOTOS
+    ) {
+      throw new AppError(
+        `Choose between 1 and ${MAX_PROOF_PHOTOS} proof photos.`,
+        400,
+      );
+    }
+  }
+  return {
+    photos: { enabled: photosEnabled, maxImages },
+    link: { enabled: linkEnabled },
+  };
+}
+
+function cleanProposalText(value, max) {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, max);
+}
+
+function cleanPortfolioLinks(value) {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[\n,]/)
+      : [];
+  const links = [];
+  for (const item of raw) {
+    let link = String(item || "").trim();
+    if (!link) continue;
+    if (!/^https?:\/\//i.test(link)) link = `https://${link}`;
+    let parsed;
+    try {
+      parsed = new URL(link);
+    } catch {
+      throw new Error("Past work links need to be web addresses.");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Past work links need to be web addresses.");
+    }
+    links.push(parsed.toString().slice(0, 500));
+    if (links.length === 5) break;
+  }
+  return links;
+}
+
+function cleanPortfolioImages(value, max = DEFAULT_PORTFOLIO_IMAGES) {
+  const raw = Array.isArray(value) ? value : [];
+  const images = [];
+  for (const item of raw) {
+    const link = String(item || "").trim();
+    if (!link) continue;
+    let parsed;
+    try {
+      parsed = new URL(link);
+    } catch {
+      throw new Error("Upload the past-work photos on this form.");
+    }
+    if (parsed.protocol !== "https:" || !parsed.hostname.endsWith("cloudinary.com")) {
+      throw new Error("Upload the past-work photos on this form.");
+    }
+    images.push(parsed.toString().slice(0, 500));
+    if (images.length === max) break;
+  }
+  return images;
+}
+
 /**
  * Buyer applies for a gig
  */
@@ -231,7 +388,7 @@ export async function applyForGig(req, res, next) {
 
     const gig = await Gig.findById(req.params.id);
     if (!gig) throw new AppError("Gig not found.", 404);
-    if (gig.status !== "open") {
+    if (gig.status !== "open" || gig.escrow?.status !== "funded") {
       throw new AppError("This gig is no longer accepting applications.", 400);
     }
 
@@ -251,7 +408,66 @@ export async function applyForGig(req, res, next) {
     const proposedDuration = typeof req.body?.proposedDuration === "string"
       ? req.body.proposedDuration.trim()
       : "2-3 days";
-    const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : null;
+    const phoneSource = req.body?.phone ?? req.body?.contactPhone;
+    const phone = typeof phoneSource === "string" ? phoneSource.trim() : null;
+    const approach = cleanProposalText(req.body?.approach, 1500);
+    const startWhen = cleanProposalText(req.body?.startWhen, 80);
+    if (!startWhen) {
+      throw new AppError("Say when you can start.", 400);
+    }
+    const asks = gig.proposalAsks || {};
+    let experience = "";
+    if (asks.experience?.enabled) {
+      experience = cleanProposalText(req.body?.experience, 800);
+      if (experience.length < 10) {
+        throw new AppError("Add the experience this gig asks for.", 400);
+      }
+    }
+    let portfolioLinks = [];
+    let portfolioImages = [];
+    if (asks.portfolio?.enabled) {
+      if (asks.portfolio.format === "image") {
+        const requiredImages =
+          asks.portfolio.maxImages || DEFAULT_PORTFOLIO_IMAGES;
+        try {
+          portfolioImages = cleanPortfolioImages(
+            req.body?.portfolioImages,
+            requiredImages,
+          );
+        } catch (err) {
+          throw new AppError(
+            err instanceof Error ? err.message : "Check the past-work photos.",
+            400,
+          );
+        }
+        // The vendor's number is the count the proposal must include.
+        // Fewer than that is not a complete application. cleanPortfolioImages
+        // already drops anything past the count.
+        if (portfolioImages.length !== requiredImages) {
+          const noun = requiredImages === 1 ? "photo" : "photos";
+          throw new AppError(
+            `This gig asks for ${requiredImages} past-work ${noun}.`,
+            400,
+          );
+        }
+      } else {
+        try {
+          portfolioLinks = cleanPortfolioLinks(req.body?.portfolioLinks);
+        } catch (err) {
+          throw new AppError(
+            err instanceof Error ? err.message : "Check the past-work links.",
+            400,
+          );
+        }
+        if (portfolioLinks.length === 0) {
+          throw new AppError("Add the past-work links this gig asks for.", 400);
+        }
+      }
+    }
+    const needsAttendance = gig.workMode === "on-site" || gig.workMode === "hybrid";
+    if (needsAttendance && req.body?.canAttend !== true) {
+      throw new AppError("Confirm you can be at the gig location.", 400);
+    }
 
     const application = await GigApplication.create({
       gigId: gig._id,
@@ -259,6 +475,12 @@ export async function applyForGig(req, res, next) {
       pitch,
       proposedDuration,
       phone,
+      experience,
+      approach,
+      portfolioLinks,
+      portfolioImages,
+      startWhen,
+      canAttend: needsAttendance ? true : null,
       status: "pending",
       payoutKobo: gig.rewardKobo,
     });
@@ -271,7 +493,7 @@ export async function applyForGig(req, res, next) {
       await notifyUser(String(gig.vendorId), {
         title: "New Gig Proposal Received",
         body: `${buyer?.name || "A buyer"} applied for your task: "${gig.title}". Review their proposal now!`,
-        url: `/hub`,
+        url: `/gigs-jobs/gigs/${gig._id}`,
         tag: `gig_app_${gig._id}`,
         type: "system",
       });
@@ -293,7 +515,8 @@ export async function applyForGig(req, res, next) {
 }
 
 /**
- * List all gigs applied to or won by the logged in buyer
+ * Gigs this buyer won. A proposal that is still pending, or was rejected,
+ * is not a task yet and stays off this list.
  */
 export async function listMyBuyerGigs(req, res, next) {
   try {
@@ -309,6 +532,7 @@ export async function listMyBuyerGigs(req, res, next) {
 
     const applications = await GigApplication.find({
       buyerId: { $in: candidateIds },
+      status: { $in: ["accepted", "submitted", "completed"] },
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -352,7 +576,9 @@ export async function listMyBuyerGigs(req, res, next) {
         payoutStatus: app.payoutStatus,
         pitch: app.pitch,
         proposedDuration: app.proposedDuration,
+        proofAsks: gig?.proofAsks || null,
         submissionProof: app.submissionProof,
+        proofRejection: publicProofRejection(app.proofRejection),
         createdAt: app.createdAt,
         updatedAt: app.updatedAt,
         vendor: {
@@ -368,7 +594,10 @@ export async function listMyBuyerGigs(req, res, next) {
     const activeTasks = list.filter((g) => ["accepted", "submitted"].includes(g.status)).length;
     const completedTasks = list.filter((g) => g.status === "completed").length;
     const totalEarnedKobo = list
-      .filter((g) => g.payoutStatus === "released")
+      .filter((g) => {
+        const gig = gigMap.get(String(g.gigId));
+        return gig?.escrow?.status === "released";
+      })
       .reduce((sum, g) => sum + (g.rewardKobo || 0), 0);
 
     res.json({
@@ -397,13 +626,22 @@ export async function submitGigWork(req, res, next) {
       throw new AppError("Sign in to submit your work.", 401);
     }
 
-    const { notes, photos = [], links = [] } = req.body || {};
-    if (!notes || notes.trim().length < 5) {
+    const notes = typeof req.body?.notes === "string" ? req.body.notes.trim() : "";
+    if (notes.length < 5) {
       throw new AppError("Please provide a summary of the work completed.", 400);
     }
 
     const gig = await Gig.findById(req.params.id);
     if (!gig) throw new AppError("Gig not found.", 404);
+
+    const buyerAccount = await Buyer.findById(req.actor.id).select("+payout");
+    if (!buyerAccount?.payout?.recipientCode) {
+      throw new AppError(
+        "Add the bank account we'll pay before you submit proof.",
+        403,
+        { code: "payout_required" },
+      );
+    }
 
     const application = await GigApplication.findOne({
       gigId: gig._id,
@@ -415,11 +653,63 @@ export async function submitGigWork(req, res, next) {
       throw new AppError("You have not been awarded this gig or it is not currently in progress.", 403);
     }
 
+    // Gigs posted before the vendor could choose a method have no proofAsks.
+    // Those still take a note, and a link when the buyer includes one.
+    // Read it lean so a missing field stays missing. A hydrated document
+    // would fill the schema defaults and look like "note only".
+    const storedProof = await Gig.findById(gig._id).select("proofAsks").lean();
+    const asks = storedProof?.proofAsks || null;
+    const photosRequired = Boolean(asks?.photos?.enabled);
+    const linkRequired = Boolean(asks?.link?.enabled);
+    const photoMax = photosRequired
+      ? asks.photos.maxImages || DEFAULT_PROOF_PHOTOS
+      : MAX_PROOF_PHOTOS;
+
+    let photos = [];
+    const sentPhotos = Array.isArray(req.body?.photos) && req.body.photos.length > 0;
+    if (photosRequired || (!asks && sentPhotos)) {
+      try {
+        photos = cleanPortfolioImages(req.body?.photos, photoMax);
+      } catch (err) {
+        throw new AppError(
+          err instanceof Error ? err.message : "Check the proof photos.",
+          400,
+        );
+      }
+      if (photosRequired && photos.length !== photoMax) {
+        const noun = photoMax === 1 ? "photo" : "photos";
+        throw new AppError(`This gig asks for ${photoMax} proof ${noun}.`, 400);
+      }
+    }
+
+    let links = [];
+    const rawLinks = req.body?.links;
+    const sentLinks = Array.isArray(rawLinks)
+      ? rawLinks.some((item) => String(item || "").trim())
+      : typeof rawLinks === "string" && rawLinks.trim().length > 0;
+    if (linkRequired || !asks || sentLinks) {
+      if (sentLinks || linkRequired) {
+        try {
+          links = cleanPortfolioLinks(rawLinks);
+        } catch (err) {
+          throw new AppError(
+            err instanceof Error ? err.message : "Check the proof link.",
+            400,
+          );
+        }
+      }
+      if (linkRequired && links.length === 0) {
+        throw new AppError("Add the proof link this gig asks for.", 400);
+      }
+      if (asks && !linkRequired) links = [];
+    }
+
     application.status = "submitted";
+    application.proofRejection = { reason: "", rejectedAt: null };
     application.submissionProof = {
-      notes: notes.trim(),
-      photos: Array.isArray(photos) ? photos : [],
-      links: Array.isArray(links) ? links : [],
+      notes,
+      photos,
+      links,
       submittedAt: new Date(),
     };
     await application.save();
@@ -433,7 +723,7 @@ export async function submitGigWork(req, res, next) {
       await notifyUser(String(gig.vendorId), {
         title: "Proof of Work Submitted!",
         body: `${buyer?.name || "Your gig agent"} submitted completion proof for "${gig.title}". Review and release payout.`,
-        url: `/hub`,
+        url: `/gigs-jobs/gigs/${gig._id}`,
         tag: `gig_sub_${gig._id}`,
         type: "system",
       });
@@ -463,14 +753,8 @@ export async function assignGig(req, res, next) {
 
     const gig = await Gig.findById(req.params.id);
     if (!gig) throw new AppError("Gig not found.", 404);
-    let vendorId = req.actor?.type === "vendor" ? req.actor.id : null;
-    if (!vendorId && req.cookies?.auth_token) {
-      try {
-        const decoded = jwt.verify(req.cookies.auth_token, process.env.JWT_SECRET);
-        if (decoded.userId && decoded.type !== "buyer") vendorId = decoded.userId;
-      } catch {}
-    }
-    if (String(gig.vendorId) !== String(vendorId)) {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId || String(gig.vendorId) !== String(vendorId)) {
       throw new AppError("You can only assign your own gigs.", 403);
     }
 
@@ -501,7 +785,7 @@ export async function assignGig(req, res, next) {
         {
           title: "🎉 Congratulations! You Won the Gig!",
           body: `You have been selected for the task: "${gig.title}". Open your Gigs dashboard to start work.`,
-          url: `/hub`,
+          url: `/gigs-jobs`,
           tag: `gig_won_${gig._id}`,
           type: "system",
         },
@@ -529,14 +813,8 @@ export async function approveGigWork(req, res, next) {
   try {
     const gig = await Gig.findById(req.params.id);
     if (!gig) throw new AppError("Gig not found.", 404);
-    let vendorId = req.actor?.type === "vendor" ? req.actor.id : null;
-    if (!vendorId && req.cookies?.auth_token) {
-      try {
-        const decoded = jwt.verify(req.cookies.auth_token, process.env.JWT_SECRET);
-        if (decoded.userId && decoded.type !== "buyer") vendorId = decoded.userId;
-      } catch {}
-    }
-    if (String(gig.vendorId) !== String(vendorId)) {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId || String(gig.vendorId) !== String(vendorId)) {
       throw new AppError("You can only approve work for your own gigs.", 403);
     }
 
@@ -550,7 +828,6 @@ export async function approveGigWork(req, res, next) {
     }
 
     application.status = "completed";
-    application.payoutStatus = "released";
     application.payoutKobo = gig.rewardKobo;
     application.reviewedAt = new Date();
     await application.save();
@@ -558,29 +835,24 @@ export async function approveGigWork(req, res, next) {
     gig.status = "completed";
     await gig.save();
 
-    // Grant bonus credit tokens to the buyer's account for task completion
-    try {
-      await Credits.findOneAndUpdate(
-        { ownerId: application.buyerId, ownerType: "buyer" },
-        {
-          $inc: { balance: 100, totalEarned: 100 },
-          $addToSet: { grants: `gig_completion:${gig._id}` },
-        },
-        { upsert: true, new: true },
-      );
-    } catch (creditErr) {
-      console.warn("⚠️ Failed to grant completion credits:", creditErr.message);
-    }
+    const release = await releaseGigPayout(gig);
+    const rewardNaira = Math.round((gig.rewardKobo || 0) / 100).toLocaleString();
+    const buyerBody =
+      release.state === "releasing"
+        ? `Your submission for "${gig.title}" was approved. ₦${rewardNaira} is on the way to your bank account.`
+        : release.state === "no_account"
+          ? `Your submission for "${gig.title}" was approved. ₦${rewardNaira} is held until you add the bank account we'll pay.`
+          : `Your submission for "${gig.title}" was approved. The payout of ₦${rewardNaira} is held and will be sent again shortly.`;
 
-    // Notify Buyer of approval and earnings release
     try {
-      const rewardNaira = Math.round((gig.rewardKobo || 0) / 100).toLocaleString();
       await notifyOwner(
         { ownerId: String(application.buyerId), ownerType: "buyer" },
         {
-          title: "💰 Gig Approved & Payout Released!",
-          body: `Your submission for "${gig.title}" was approved! ₦${rewardNaira} bounty has been credited to your account.`,
-          url: `/hub`,
+          title: release.state === "releasing"
+            ? "Gig approved. Your payout is on the way."
+            : "Gig approved. Your payout is held.",
+          body: buyerBody,
+          url: `/gigs-jobs`,
           tag: `gig_approved_${gig._id}`,
           type: "system",
         },
@@ -592,8 +864,96 @@ export async function approveGigWork(req, res, next) {
     res.json({
       success: true,
       data: {
-        message: "Work approved and payout released to the gig agent!",
+        message: release.state === "releasing"
+          ? "Work approved. The payout is on the way to the buyer's bank account."
+          : release.state === "no_account"
+            ? "Work approved. The payout is held until the buyer adds a bank account."
+            : "Work approved. The payout is held and can be sent again.",
         gigStatus: "completed",
+        payout: release.state,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Vendor cancels a submitted proof and says why. The buyer keeps the gig
+ * and can send proof again, unless the vendor also reopens it. Reopening
+ * clears the assignment and puts every proposal back up for review.
+ */
+export async function declineGigProof(req, res, next) {
+  try {
+    const gig = await Gig.findById(req.params.id);
+    if (!gig) throw new AppError("Gig not found.", 404);
+    const vendorId = await actingVendorId(req);
+    if (!vendorId || String(gig.vendorId) !== String(vendorId)) {
+      throw new AppError("You can only review proof on your own gigs.", 403);
+    }
+    if (gig.status !== "submitted") {
+      throw new AppError("There is no proof waiting on this gig.", 400);
+    }
+
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (reason.length < 10) {
+      throw new AppError("Say why this proof is being cancelled, in at least 10 characters.", 400);
+    }
+    if (reason.length > 1000) {
+      throw new AppError("Keep the reason under 1000 characters.", 400);
+    }
+    const reopen = req.body?.reopen === true;
+
+    const application = await GigApplication.findOne({
+      gigId: gig._id,
+      status: "submitted",
+    });
+    if (!application) {
+      throw new AppError("There is no proof waiting on this gig.", 400);
+    }
+
+    application.proofRejection = { reason, rejectedAt: new Date() };
+    application.markModified("proofRejection");
+    if (reopen) {
+      await GigApplication.updateMany(
+        { gigId: gig._id, _id: { $ne: application._id }, status: "rejected" },
+        { $set: { status: "pending" } },
+      );
+      application.status = "pending";
+      gig.status = "open";
+      gig.assignedBuyerId = null;
+      gig.assignedApplicationId = null;
+    } else {
+      application.status = "accepted";
+      gig.status = "assigned";
+    }
+    await application.save();
+    await gig.save();
+
+    try {
+      await notifyOwner(
+        { ownerId: String(application.buyerId), ownerType: "buyer" },
+        {
+          title: reopen ? "Your proof was cancelled" : "Send proof again",
+          body: reopen
+            ? `Your proof for "${gig.title}" was cancelled: ${reason} The gig is open for proposals again.`
+            : `Your proof for "${gig.title}" was cancelled: ${reason} You still have the gig and can send proof again.`,
+          url: `/gigs-jobs`,
+          tag: `gig_proof_declined_${gig._id}`,
+          type: "system",
+        },
+      );
+    } catch (notifErr) {
+      console.warn("⚠️ Failed to notify buyer of cancelled proof:", notifErr.message);
+    }
+
+    res.json({
+      success: true,
+      data: {
+        message: reopen
+          ? "Proof cancelled. The gig is open for proposals again."
+          : "Proof cancelled. The buyer can send proof again.",
+        gigStatus: gig.status,
       },
     });
   } catch (err) {
@@ -606,17 +966,7 @@ export async function approveGigWork(req, res, next) {
  */
 export async function createGig(req, res, next) {
   try {
-    let vendorId = req.actor?.type === "vendor" ? req.actor.id : null;
-    if (!vendorId && req.cookies?.auth_token) {
-      try {
-        const decoded = jwt.verify(req.cookies.auth_token, process.env.JWT_SECRET);
-        if (decoded.userId && decoded.type !== "buyer") {
-          const user = await User.findById(decoded.userId).select("_id").lean();
-          if (user) vendorId = String(user._id);
-        }
-      } catch {}
-    }
-
+    const vendorId = await actingVendorId(req);
     if (!vendorId) {
       throw new AppError("Only vendors can post tasks and gigs.", 403);
     }
@@ -624,7 +974,7 @@ export async function createGig(req, res, next) {
     const {
       title,
       description,
-      category = "custom",
+      category,
       workMode = "on-site",
       location = "Nigeria",
       rewardType = "instant",
@@ -632,9 +982,33 @@ export async function createGig(req, res, next) {
       milestones = [],
       deadline = null,
       requiredSkills = [],
+      proposalAsks = {},
+      proofAsks = {},
       imageUrl = null,
       images = [],
     } = req.body || {};
+
+    const gigCategories = new Set([
+      "audit_kyc",
+      "delivery_logistics",
+      "photography_media",
+      "marketing_promotion",
+      "technical_service",
+      "inventory_warehouse",
+      "custom",
+    ]);
+    if (!category || !gigCategories.has(category)) {
+      throw new AppError(
+        "Please choose an assignment category. Jobs and service offers are not posted as gigs.",
+        400,
+      );
+    }
+    if (!["remote", "on-site", "hybrid"].includes(workMode)) {
+      throw new AppError("Choose how the gig is done.", 400);
+    }
+    if (!["instant", "milestone"].includes(rewardType)) {
+      throw new AppError("Choose how the bounty is paid.", 400);
+    }
 
     if (!title || title.trim().length < 5) {
       throw new AppError("Gig title must be at least 5 characters.", 400);
@@ -642,12 +1016,31 @@ export async function createGig(req, res, next) {
     if (!description || description.trim().length < 10) {
       throw new AppError("Gig description must be at least 10 characters.", 400);
     }
-    if (rewardType === "instant" && (!rewardKobo || rewardKobo <= 0)) {
+
+    let milestoneRows = [];
+    let payoutKobo = Number(rewardKobo);
+    if (rewardType === "milestone") {
+      if (!Array.isArray(milestones) || milestones.length === 0) {
+        throw new AppError("Add at least one milestone.", 400);
+      }
+      milestoneRows = milestones.map((row) => ({
+        title: typeof row?.title === "string" ? row.title.trim() : "",
+        amountKobo: Number(row?.amountKobo),
+      }));
+      if (milestoneRows.some((row) => !row.title || !(row.amountKobo > 0))) {
+        throw new AppError("Each milestone needs a deliverable and an amount.", 400);
+      }
+      payoutKobo = milestoneRows.reduce((sum, row) => sum + row.amountKobo, 0);
+    } else if (!(payoutKobo > 0)) {
       throw new AppError("Please specify a valid reward amount.", 400);
     }
 
+    const proposalAskRows = readProposalAsks(proposalAsks);
+    const proofAskRows = readProofAsks(proofAsks);
+
     const store = await Store.findOne({ vendorId }).select("_id").lean();
 
+    const vendor = await User.findById(vendorId).select("email");
     const gig = await Gig.create({
       vendorId,
       storeId: store?._id || null,
@@ -657,22 +1050,268 @@ export async function createGig(req, res, next) {
       workMode,
       location: location.trim(),
       rewardType,
-      rewardKobo: Number(rewardKobo),
-      milestones,
+      rewardKobo: payoutKobo,
+      milestones: milestoneRows,
       deadline: deadline ? new Date(deadline) : null,
       requiredSkills: Array.isArray(requiredSkills) ? requiredSkills : [],
+      proposalAsks: proposalAskRows,
+      proofAsks: proofAskRows,
       imageUrl: imageUrl || null,
       images: Array.isArray(images) ? images : [],
-      status: "open",
+      status: "unfunded",
     });
+
+    let funding;
+    try {
+      funding = await startGigFunding(gig, vendor?.email);
+    } catch (err) {
+      await Gig.deleteOne({ _id: gig._id, status: "unfunded" });
+      throw err;
+    }
 
     res.status(201).json({
       success: true,
       data: {
         id: String(gig._id),
-        message: "Gig published successfully! Premium buyers and agents can now apply.",
+        authorizationUrl: funding.authorizationUrl,
+        reference: funding.reference,
+        rewardKobo: funding.rewardKobo,
+        paystackFeeKobo: funding.paystackFeeKobo,
+        totalKobo: funding.totalKobo,
+        message: "Pay the bounty to publish this gig.",
       },
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Gigs this vendor posted, with the pitches buyers sent.
+ */
+export async function listPostedGigs(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) {
+      throw new AppError("Only a vendor can view posted gigs.", 403);
+    }
+
+    const gigs = await Gig.find({ vendorId }).sort({ createdAt: -1 }).lean();
+    const gigIds = gigs.map((gig) => gig._id);
+    const applications = gigIds.length
+      ? await GigApplication.find({ gigId: { $in: gigIds } })
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
+
+    const buyerIds = [...new Set(applications.map((app) => String(app.buyerId)))];
+    const buyers = buyerIds.length
+      ? await Buyer.find({ _id: { $in: buyerIds } }).select("name avatar").lean()
+      : [];
+    const buyerMap = new Map(buyers.map((buyer) => [String(buyer._id), buyer]));
+
+    const byGig = new Map();
+    for (const app of applications) {
+      const key = String(app.gigId);
+      const row = {
+        id: String(app._id),
+        buyerId: String(app.buyerId),
+        buyerName: buyerMap.get(String(app.buyerId))?.name || "Buyer",
+        buyerAvatar: buyerMap.get(String(app.buyerId))?.avatar || null,
+        pitch: app.pitch,
+        proposedDuration: app.proposedDuration,
+        status: app.status,
+        submissionProof: app.submissionProof || null,
+        createdAt: app.createdAt,
+      };
+      const list = byGig.get(key) || [];
+      list.push(row);
+      byGig.set(key, list);
+    }
+
+    res.json({
+      success: true,
+      data: {
+        gigs: gigs.map((gig) => ({
+          id: String(gig._id),
+          title: gig.title,
+          description: gig.description,
+          category: gig.category,
+          workMode: gig.workMode,
+          location: gig.location,
+          rewardType: gig.rewardType,
+          rewardKobo: gig.rewardKobo,
+          deadline: gig.deadline,
+          status: gig.status,
+          applicantCount: gig.applicantCount || 0,
+          createdAt: gig.createdAt,
+          applications: byGig.get(String(gig._id)) || [],
+        })),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+const GIG_CATEGORIES = new Set([
+  "audit_kyc",
+  "delivery_logistics",
+  "photography_media",
+  "marketing_promotion",
+  "technical_service",
+  "inventory_warehouse",
+  "custom",
+]);
+
+/**
+ * Vendor edits a gig until the first person applies. The bounty stays as paid.
+ */
+export async function updateGig(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) {
+      throw new AppError("Only vendors can edit a gig.", 403);
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      throw new AppError("Gig not found.", 404);
+    }
+
+    const gig = await Gig.findOne({ _id: req.params.id, vendorId });
+    if (!gig) throw new AppError("Gig not found.", 404);
+    if (gig.status !== "unfunded" && gig.status !== "open") {
+      throw new AppError("This gig can no longer be edited.", 400);
+    }
+    const applied = await GigApplication.countDocuments({ gigId: gig._id });
+    if (applied > 0) {
+      throw new AppError("Editing is closed. Someone has already applied.", 409);
+    }
+
+    const {
+      title,
+      description,
+      category,
+      workMode = "on-site",
+      location = "Nigeria",
+      deadline = null,
+      requiredSkills = [],
+      proposalAsks = {},
+      proofAsks,
+    } = req.body || {};
+
+    if (!category || !GIG_CATEGORIES.has(category)) {
+      throw new AppError("Please choose an assignment category.", 400);
+    }
+    if (!["remote", "on-site", "hybrid"].includes(workMode)) {
+      throw new AppError("Choose how the gig is done.", 400);
+    }
+    if (!title || title.trim().length < 5) {
+      throw new AppError("Gig title must be at least 5 characters.", 400);
+    }
+    if (!description || description.trim().length < 10) {
+      throw new AppError("Gig description must be at least 10 characters.", 400);
+    }
+
+    gig.title = title.trim();
+    gig.description = description.trim();
+    gig.category = category;
+    gig.workMode = workMode;
+    gig.location = typeof location === "string" && location.trim() ? location.trim() : "Nigeria";
+    gig.deadline = deadline ? new Date(deadline) : null;
+    gig.requiredSkills = Array.isArray(requiredSkills)
+      ? requiredSkills
+          .filter((skill) => typeof skill === "string" && skill.trim())
+          .map((skill) => skill.trim())
+          .slice(0, 12)
+      : [];
+    gig.proposalAsks = readProposalAsks(proposalAsks);
+    gig.markModified("proposalAsks");
+    if (proofAsks !== undefined) {
+      gig.proofAsks = readProofAsks(proofAsks);
+      gig.markModified("proofAsks");
+    }
+    await gig.save();
+
+    res.json({ success: true, data: { id: String(gig._id) } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** What publishing this bounty will charge, before a gig is created. */
+export async function quoteGigCharge(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) throw new AppError("Only vendors can post gigs.", 403);
+    const rewardKobo = Number(req.body?.rewardKobo);
+    if (!(rewardKobo > 0)) {
+      throw new AppError("Please specify a valid reward amount.", 400);
+    }
+    res.json({ success: true, data: quoteGigBounty(rewardKobo) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Publish a gig once Paystack confirms the bounty charge. */
+export async function confirmGigPayment(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) throw new AppError("Only vendors can fund a gig.", 403);
+    const reference = String(req.body?.reference ?? "").trim();
+    if (!reference.startsWith("gigfund_")) {
+      throw new AppError("That payment does not belong to a gig.", 400);
+    }
+    const gig = await Gig.findOne({ "escrow.chargeReference": reference });
+    if (!gig || String(gig.vendorId) !== String(vendorId)) {
+      throw new AppError("Gig not found.", 404);
+    }
+    const result = await confirmGigFunding(gig);
+    res.json({ success: true, data: { id: String(gig._id), ...result } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Restart checkout for a gig whose payment was never completed. */
+export async function payGig(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) throw new AppError("Only vendors can fund a gig.", 403);
+    const gig = await Gig.findById(req.params.id);
+    if (!gig) throw new AppError("Gig not found.", 404);
+    if (String(gig.vendorId) !== String(vendorId)) {
+      throw new AppError("You can only fund your own gigs.", 403);
+    }
+    if (gig.status !== "unfunded") {
+      throw new AppError("This gig is already funded.", 400);
+    }
+    const vendor = await User.findById(vendorId).select("email");
+    const funding = await startGigFunding(gig, vendor?.email);
+    res.json({ success: true, data: { id: String(gig._id), ...funding } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Cancel an open, unassigned gig and refund the bounty. */
+export async function cancelGig(req, res, next) {
+  try {
+    const vendorId = await actingVendorId(req);
+    if (!vendorId) throw new AppError("Only vendors can cancel a gig.", 403);
+    const gig = await Gig.findById(req.params.id);
+    if (!gig) throw new AppError("Gig not found.", 404);
+    if (String(gig.vendorId) !== String(vendorId)) {
+      throw new AppError("You can only cancel your own gigs.", 403);
+    }
+    if (gig.status === "unfunded") {
+      gig.status = "cancelled";
+      await gig.save();
+      res.json({ success: true, data: { status: "cancelled" } });
+      return;
+    }
+    await refundOpenGig(gig);
+    res.json({ success: true, data: { status: "cancelled", refunded: true } });
   } catch (err) {
     next(err);
   }

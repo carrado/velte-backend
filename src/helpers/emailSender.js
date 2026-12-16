@@ -314,3 +314,54 @@ export const sendBuyerSponsoredAdvertEmail = async ({
     console.error("❌ Error sending buyer sponsored advert email:", error.message || error);
   }
 };
+
+/**
+ * Invites a logistics company to join Velte (a buyer suggested them). Throws
+ * on failure � the caller needs to know the invite never left, so it can
+ * undo the invite row and tell the buyer.
+ */
+export const sendLogisticsInviteEmail = async ({
+  to,
+  companyName,
+  inviterName,
+  inviteUrl,
+  expiresInDays,
+}) => {
+  try {
+    const templatePath = path.join(
+      process.cwd(),
+      "src",
+      "emailTemplates",
+      "logisticsInvite.html"
+    );
+
+    let htmlContent = fs.readFileSync(templatePath, "utf8");
+
+    // companyName and inviterName are typed by a buyer, so they are escaped
+    // before they go into HTML.
+    const esc = (s) =>
+      String(s ?? "").replace(
+        /[&<>"']/g,
+        (c) =>
+          ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+      );
+
+    htmlContent = htmlContent
+      .replace(/{{companyName}}/g, esc(companyName))
+      .replace(/{{inviterName}}/g, esc(inviterName))
+      .replace(/{{inviteUrl}}/g, inviteUrl)
+      .replace(/{{expiresInDays}}/g, String(expiresInDays));
+
+    const { error } = await resend.emails.send({
+      to,
+      from: "no-reply@velte.ng",
+      subject: `${String(inviterName).replace(/[\r\n]+/g, " ")} invited you to deliver on Velte`,
+      html: htmlContent,
+    });
+    if (error) throw new Error(error.message);
+    console.log(`? Logistics invite email sent to ${to}`);
+  } catch (error) {
+    console.error("? Error sending logistics invite email:", error.message || error);
+    throw new Error("Failed to send logistics invite email");
+  }
+};

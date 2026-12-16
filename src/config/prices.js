@@ -14,6 +14,16 @@ export const SUBSCRIPTION_PRICES_NGN = {
  *  order. Reminders go out in the last 12 hours of this window. */
 export const CONFIRMATION_WINDOW_HOURS = 48;
 
+/** The same window for a BYOL order, which starts when the buyer's own
+ *  courier collects it (the PIN handover) rather than when it arrives —
+ *  Velte can't see the delivery, so it has to cover the journey too. */
+export const BYOL_CONFIRMATION_WINDOW_HOURS = 168;
+
+/** How long a logistics firm has to accept a delivery job the buyer chose
+ *  for it. After this the offer lapses and the buyer is asked to pick
+ *  another firm — the buyer has already paid, so it cannot be open-ended. */
+export const DELIVERY_OFFER_WINDOW_HOURS = 12;
+
 export function subscriptionPriced(plan, interval) {
   const row = SUBSCRIPTION_PRICES_NGN[plan];
   const key = interval === "yearly" ? "annual" : interval;

@@ -221,6 +221,19 @@ export async function createTransferRecipient({ accountName, accountNumber, bank
  * @param {string} params.reference      - Unique idempotency reference
  * @returns {Promise<{ transferCode: string, status: string }>}
  */
+/**
+ * Refund a charge back to the customer. Used when a vendor cancels a funded
+ * gig that nobody has been assigned to.
+ *
+ * @param {string} reference Paystack transaction reference
+ */
+export async function refundTransaction(reference) {
+  return paystackFetch("/refund", {
+    method: "POST",
+    body: JSON.stringify({ transaction: reference }),
+  });
+}
+
 export async function initiateTransfer({ recipientCode, amountNaira, reason, reference }) {
   const data = await paystackFetch("/transfer", {
     method: "POST",

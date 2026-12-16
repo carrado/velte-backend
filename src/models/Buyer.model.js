@@ -26,6 +26,35 @@ import bcrypt from "bcryptjs";
 // is genuinely needed there and nowhere else — it's still asked for at that
 // exact moment (see the existing needs_identity flow), which keeps sign-in
 // to one tap.
+const CASUAL_SERVICE_CATEGORIES = [
+  "home_services",
+  "beauty",
+  "tech",
+  "tutoring",
+  "auto",
+];
+
+const casualServiceSchema = new mongoose.Schema(
+  {
+    title: { type: String, required: true, trim: true, maxlength: 100 },
+    description: { type: String, required: true, trim: true, maxlength: 500 },
+    category: {
+      type: String,
+      required: true,
+      enum: CASUAL_SERVICE_CATEGORIES,
+    },
+    priceRange: { type: String, default: null, trim: true, maxlength: 60 },
+    location: { type: String, default: null, trim: true, maxlength: 80 },
+    contactPreference: {
+      type: String,
+      enum: ["whatsapp", "email", "phone"],
+      default: "whatsapp",
+    },
+    isActive: { type: Boolean, default: true },
+  },
+  { timestamps: true },
+);
+
 const buyerSchema = new mongoose.Schema(
   {
     // Was `required: true, unique: true` while phone+OTP was the only way in.
@@ -243,6 +272,37 @@ const buyerSchema = new mongoose.Schema(
       ref: "User",
       default: null,
     },
+    // Casual services (Phase 0A, 2026-12-01). A buyer may list a few side
+    // offerings without becoming a vendor. The cap is the product: three
+    // simple listings, no catalogue, no wallet, no dashboard. A professional
+    // catalogue stays on the vendor account.
+    casualServices: {
+      type: [casualServiceSchema],
+      default: [],
+    },
+    casualServicesLimit: {
+      type: Number,
+      default: 3,
+    },
+    // Where gig bounties are transferred. Same shape as a vendor payout:
+    // the account name comes from Paystack's resolve, never from the buyer,
+    // and `recipientCode` is what a transfer is sent to. select:false so it
+    // never rides along on an ordinary buyer read.
+    payout: {
+      type: new mongoose.Schema(
+        {
+          bankCode: { type: String, default: null },
+          bankName: { type: String, default: null },
+          accountNumber: { type: String, default: null },
+          accountName: { type: String, default: null },
+          recipientCode: { type: String, default: null },
+          verifiedAt: { type: Date, default: null },
+        },
+        { _id: false },
+      ),
+      default: () => ({}),
+      select: false,
+    },
     // NOTE: search-usage counters used to live here. They moved to their own
     // Usage collection (2026-08-29) once vendors needed metering too, and
     // that collection is itself gone (2026-08-31) — there is no monthly
@@ -283,6 +343,10 @@ buyerSchema.index(
   { email: 1 },
   { unique: true, partialFilterExpression: { email: { $type: "string" } } },
 );
+buyerSchema.index({
+  "casualServices.category": 1,
+  "casualServices.isActive": 1,
+});
 
 // Strip the OTP out of any serialized response — belt-and-suspenders in
 // case a query forgets to .select() it out.
