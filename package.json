@@ -10,7 +10,7 @@
     "backfill:embeddings": "node src/scripts/backfill-embeddings.js",
     "reembed:stores": "node src/scripts/reembed-stores.js",
     "backfill:lead-descriptions": "node src/scripts/backfill-lead-descriptions.js",
-    "backfill:vendor-geo": "node src/scripts/backfill-vendor-geo.js",
+    "backfill:vendor-geo": "node src/scripts/backfill-vendor-geo.js", "backfill:roles": "node src/scripts/backfill-roles.js",
     "fix:buyer-indexes": "node src/scripts/fix-buyer-indexes.js"
   },
   "dependencies": {

@@ -13,7 +13,12 @@ const EMPLOYMENT_TYPES = new Set([
 const WORK_MODES = new Set(["remote", "on-site", "hybrid"]);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function presentJob(job) {
+function presentJob(job, { isOwner = false } = {}) {
+  const closed =
+    job.status === "closed" ||
+    (job.status === "open" &&
+      job.deadline &&
+      new Date(job.deadline).getTime() < Date.now());
   return {
     id: String(job._id),
     title: job.title,
@@ -25,9 +30,10 @@ function presentJob(job) {
     salaryMaxKobo: job.salaryMaxKobo,
     salaryPeriod: job.salaryPeriod,
     salaryNegotiable: Boolean(job.salaryNegotiable),
-    applicationEmail: job.applicationEmail,
+    // Closed jobs don't expose the poster's email anywhere.
+    ...(closed && !isOwner ? {} : { applicationEmail: job.applicationEmail }),
     deadline: job.deadline,
-    status: job.status,
+    status: closed ? "closed" : job.status,
     createdAt: job.createdAt,
   };
 }
@@ -104,7 +110,7 @@ export async function listMyJobs(req, res, next) {
       .sort({ createdAt: -1 })
       .lean();
 
-    res.json({ success: true, data: { jobs: jobs.map(presentJob) } });
+    res.json({ success: true, data: { jobs: jobs.map((job) => presentJob(job, { isOwner: true })) } });
   } catch (err) {
     next(err);
   }
@@ -216,7 +222,7 @@ export async function getJob(req, res, next) {
 
     const vendorId = await actingVendorId(req);
     if (vendorId && String(job.vendorId) === vendorId) {
-      res.json({ success: true, data: presentJob(job) });
+      res.json({ success: true, data: presentJob(job, { isOwner: true }) });
       return;
     }
 
@@ -252,7 +258,7 @@ export async function closeJob(req, res, next) {
     job.status = "closed";
     await job.save();
 
-    res.json({ success: true, data: presentJob(job) });
+    res.json({ success: true, data: presentJob(job, { isOwner: true }) });
   } catch (err) {
     next(err);
   }

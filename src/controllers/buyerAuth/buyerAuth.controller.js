@@ -279,6 +279,7 @@ export async function me(req, res, next) {
 }
 
 export async function logout(_req, res) {
+  res.clearCookie("auth_token", clearSessionCookieOptions());
   res.clearCookie("buyer_auth_token", clearSessionCookieOptions());
   res.status(200).json({ success: true, data: { message: "Logged out." } });
 }

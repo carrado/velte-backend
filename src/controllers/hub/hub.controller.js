@@ -741,7 +741,6 @@ export async function trackAdvertEngagement(req, res, next) {
       req.user?._id ||
       req.buyer?._id ||
       req.cookies?.auth_token ||
-      req.cookies?.buyer_auth_token ||
       req.headers["x-forwarded-for"] ||
       req.ip ||
       "anonymous";

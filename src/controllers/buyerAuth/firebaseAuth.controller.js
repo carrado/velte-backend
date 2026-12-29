@@ -290,30 +290,30 @@ export async function firebaseSignIn(req, res, next) {
     // in one call — see that route). No match, but an `auth_token` cookie
     // is already present in this browser, means it belongs to some OTHER,
     // unrelated vendor — cleared rather than left to silently coexist.
+    // ── One unified session cookie (unified identity, 2026-12-29) ──────
+    //
+    // The legacy `buyer_auth_token` is retired: a buyer now signs in with
+    // the same `auth_token` a vendor does, carrying `activeRole: "buyer"`.
+    // A verified vendor sharing this email is linked, and the session's
+    // User id is theirs (so /auth/me can still resolve both sides); a
+    // buyer with no sibling vendor account gets their own Buyer id as the
+    // userId — userProfile.js's /auth/me builds the buyer profile from the
+    // Buyer document for that case.
     const vendor = email ? await findVerifiedVendorByEmail(email) : null;
     if (vendor) {
       await linkVerifiedAccounts({ buyerId: buyer._id, vendorId: vendor._id });
-      // Same claim shape controllers/auth/auth.js's loginAsVendor signs —
-      // no `type` claim, since resolveActor.js's own vendor branch checks
-      // for exactly that ABSENCE to reject a replayed buyer token here.
-      const vendorToken = jwt.sign(
-        { userId: vendor._id },
-        process.env.JWT_SECRET,
-        { expiresIn: SESSION_TTL },
-      );
-      res.cookie("auth_token", vendorToken, sessionCookieOptions());
-    } else if (req.cookies?.auth_token) {
-      res.clearCookie("auth_token", clearSessionCookieOptions());
     }
-
-    // See this file's own header for the claims and why they are shaped
-    // this way.
+    const userId = vendor ? vendor._id : buyer._id;
     const token = jwt.sign(
-      { buyerId: buyer._id, type: "buyer" },
+      {
+        userId: String(userId),
+        activeRole: "buyer",
+        buyerId: String(buyer._id),
+      },
       process.env.JWT_SECRET,
       { expiresIn: SESSION_TTL },
     );
-    res.cookie("buyer_auth_token", token, sessionCookieOptions());
+    res.cookie("auth_token", token, sessionCookieOptions());
 
     res.status(200).json({ success: true, data: { buyer } });
   } catch (err) {

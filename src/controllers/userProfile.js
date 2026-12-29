@@ -1,30 +1,14 @@
 import jwt from "jsonwebtoken";
 import User from "../models/Users.js";
 import Buyer from "../models/Buyer.model.js";
+import { resolveBuyerId } from "../utils/sessionToken.js";
 import PlatformSubscription from "../models/PlatformSubscription.model.js";
 import { resolveTier } from "../services/tier.service.js";
 import { presentPayout } from "../utils/payoutPresenter.js";
 
-// GET /auth/me — "the single auth API" (2026-09-16). Used to be vendor-only,
-// gated by verifyAuth (see routes/auth.js's own comment on why that's gone
-// from this route now). Reads BOTH auth_token and buyer_auth_token itself
-// and returns whichever resolve, together, in one response — trustworthy
-// doing so because loginAsVendor and firebaseSignIn now pair or clear the
-// OTHER cookie at login time (see identityLink.service.js), so the two
-// cookies in a real request are guaranteed to already agree.
-//
-// ALWAYS 200s. A missing/invalid cookie of either kind resolves to `null`,
-// never an error — a guest, or a buyer with no vendor account (or vice
-// versa), is a normal answer here. A VENDOR cookie that verifies but fails
-// to resolve (account deleted, or never verified) is reported as
-// `vendorError` INSTEAD OF failing the whole response with a non-2xx —
-// deliberately, so a lenient caller (src/app/api/auth/whoami/route.ts in
-// the velte repo) still gets back whatever buyer data resolved
-// successfully alongside it. The STRICT frontend route
-// (src/app/api/auth/me/route.ts, gated locally by requireAuth() before it
-// ever calls this) is what turns `vendorError` back into the 403/404 its
-// own callers have always seen — that behavior moved to the frontend, not
-// removed.
+// GET /auth/me — unified identity (2026-12-27). A single user session
+// (`auth_token`) resolves to one User, which carries its own `activeRole`.
+// Returns `{ user, vendorError }`. ALWAYS 200s for a missing/invalid cookie.
 function isJwtError(err) {
   return (
     err?.name === "TokenExpiredError" ||
@@ -35,129 +19,101 @@ function isJwtError(err) {
 
 export const profile = async (req, res, next) => {
   try {
-    let vendor = null;
+    let user = null;
+    let buyer = null;
     let vendorError = null;
-    const vendorToken = req.cookies?.auth_token;
-    if (vendorToken) {
+    const token = req.cookies?.auth_token;
+    if (token) {
       let decoded = null;
       try {
-        decoded = jwt.verify(vendorToken, process.env.JWT_SECRET);
+        decoded = jwt.verify(token, process.env.JWT_SECRET);
       } catch (err) {
-        // Expired or forged is "no vendor". A database failure is not —
-        // swallowing it here made a signed-in person look logged out.
         if (!isJwtError(err)) throw err;
       }
-      // Same check resolveActor.js's own vendor branch uses — the vendor
-      // JWT carries `userId` and no `type` claim, which is what stops a
-      // buyer token being replayed here.
       if (decoded?.userId && decoded.type !== "buyer") {
-        // `+payout` is selected only so the masked summary can ride the
-        // session; the raw sub-document is replaced below, never returned.
-        const user = await User.findById(decoded.userId).select(
+        const raw = await User.findById(decoded.userId).select(
           "-password -emailOtp -changePasswordOtp +payout",
         );
-        if (!user) {
+        if (!raw && decoded.activeRole === "buyer") {
+          // Buyer-only session: the unified auth_token's userId is the
+          // Buyer id (no paired User document exists). Build the profile
+          // from the Buyer so the frontend shell sees activeRole "buyer".
+          const b = await Buyer.findById(decoded.buyerId || decoded.userId)
+            .select("_id name email avatar phone")
+            .lean();
+          if (b) {
+            buyer = b;
+            user = {
+              id: String(b._id),
+              _id: b._id,
+              name: b.name || "",
+              email: b.email,
+              avatar: b.avatar || null,
+              phone: b.phone || null,
+              activeRole: "buyer",
+              roles: { buyer: true, vendor: false },
+            };
+          } else {
+            vendorError = { status: 404, message: "User not found" };
+          }
+        } else if (!raw) {
           vendorError = { status: 404, message: "User not found" };
-        } else if (!user.accountVerified) {
+        } else if (!raw.accountVerified) {
           vendorError = {
             status: 403,
             message: "Your account is not verified. Please verify your email.",
-            email: user.email,
+            email: raw.email,
           };
         } else {
-          const tier = await resolveTier({ id: user._id, type: "vendor" });
+          const isBuyer = raw.activeRole === "buyer";
+          const ownerType = isBuyer ? "buyer" : "vendor";
+          const tier = await resolveTier({ id: raw._id, type: ownerType });
           const sub = await PlatformSubscription.findOne({
-            ownerId: user._id,
-            ownerType: "vendor",
+            ownerId: raw._id,
+            ownerType,
             status: { $in: ["trialing", "active", "past_due", "cancelled"] },
             currentPeriodEnd: { $gt: new Date() },
           })
             .lean()
             .catch(() => null);
 
-          const rawVendor = user.toObject();
-          delete rawVendor.password;
-          delete rawVendor.requestPhoneOtp;
-          delete rawVendor.requestPendingPhone;
-          delete rawVendor.requestPhone;
-          delete rawVendor.paystackSubaccount;
-          // Masked bank summary, or null when none is on file. Replaces the
-          // raw sub-document (account number, recipient code).
-          rawVendor.payout = presentPayout(user.payout);
-          delete rawVendor.blockReason;
-          delete rawVendor.__v;
-          if (rawVendor.verification) {
-            delete rawVendor.verification.kycReference;
+          const obj = raw.toObject();
+          delete obj.password;
+          delete obj.requestPhoneOtp;
+          delete obj.requestPendingPhone;
+          delete obj.requestPhone;
+          delete obj.paystackSubaccount;
+          obj.payout = presentPayout(raw.payout);
+          delete obj.blockReason;
+          delete obj.__v;
+          if (obj.verification) delete obj.verification.kycReference;
+
+          user = {
+            ...obj,
+            tier,
+            subscription: sub
+              ? {
+                  _id: sub._id,
+                  plan: sub.plan,
+                  status: sub.status,
+                  interval: sub.interval,
+                  currentPeriodEnd: sub.currentPeriodEnd,
+                  trialEndsAt: sub.trialEndsAt ?? null,
+                }
+              : null,
+          };
+
+          if (isBuyer) {
+            const buyerId = decoded.buyerId || (await resolveBuyerId(raw));
+            if (buyerId) {
+              buyer = await Buyer.findById(buyerId).lean().catch(() => null);
+            }
           }
-
-          vendor = {
-            ...rawVendor,
-            tier,
-            subscription: sub
-              ? {
-                  _id: sub._id,
-                  plan: sub.plan,
-                  status: sub.status,
-                  interval: sub.interval,
-                  currentPeriodEnd: sub.currentPeriodEnd,
-                  trialEndsAt: sub.trialEndsAt ?? null,
-                }
-              : null,
-          };
         }
       }
     }
 
-    let buyer = null;
-    const buyerToken = req.cookies?.buyer_auth_token;
-    if (buyerToken) {
-      let decoded = null;
-      try {
-        decoded = jwt.verify(buyerToken, process.env.JWT_SECRET);
-      } catch (err) {
-        if (!isJwtError(err)) throw err;
-      }
-      if (decoded?.type === "buyer" && decoded.buyerId) {
-        const rawBuyer = await Buyer.findById(decoded.buyerId).select("+payout");
-        if (rawBuyer) {
-          const tier = await resolveTier({ id: rawBuyer._id, type: "buyer" });
-          const sub = await PlatformSubscription.findOne({
-            ownerId: rawBuyer._id,
-            ownerType: "buyer",
-            status: { $in: ["trialing", "active", "past_due", "cancelled"] },
-            currentPeriodEnd: { $gt: new Date() },
-          })
-            .lean()
-            .catch(() => null);
-
-          const cleanBuyer = rawBuyer.toObject();
-          delete cleanBuyer.__v;
-          delete cleanBuyer.blockReason;
-          // Same masked summary as the vendor: null when none is on file.
-          cleanBuyer.payout = presentPayout(rawBuyer.payout);
-
-          buyer = {
-            ...cleanBuyer,
-            tier,
-            subscription: sub
-              ? {
-                  _id: sub._id,
-                  plan: sub.plan,
-                  status: sub.status,
-                  interval: sub.interval,
-                  currentPeriodEnd: sub.currentPeriodEnd,
-                  trialEndsAt: sub.trialEndsAt ?? null,
-                }
-              : null,
-          };
-        }
-      }
-    }
-
-    return res.status(200).json({
-      success: true,
-      data: { vendor, buyer, vendorError },
-    });
+    res.status(200).json({ success: true, data: { user, buyer, vendorError } });
   } catch (err) {
     next(err);
   }

@@ -35,7 +35,17 @@ import User from "../models/Users.js";
 export async function findVerifiedVendorByEmail(email) {
   if (!email) return null;
   try {
-    return await User.findOne({ email, accountVerified: true })
+    // Unified identity: buyers are Users too, so a verified email alone no
+    // longer means vendor. Require the vendor role (or a vendor username /
+    // company, for accounts that predate the roles map).
+    return await User.findOne({
+      email,
+      accountVerified: true,
+      $or: [
+        { username: { $exists: true, $nin: [null, ""] } },
+        { "company.name": { $exists: true, $nin: [null, ""] } },
+      ],
+    })
       .select("_id email")
       .lean();
   } catch (err) {

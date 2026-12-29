@@ -1,78 +1,55 @@
 import jwt from "jsonwebtoken";
+
 import Buyer from "../models/Buyer.model.js";
+import User from "../models/Users.js";
+import { resolveBuyerId } from "../utils/sessionToken.js";
 
-// Mirrors middleware/auth.js's verifyAuth, but resolves against the Buyer
-// collection via a separate cookie (`buyer_auth_token`, not `auth_token`) so
-// a buyer session and a vendor session can coexist in the same browser
-// without colliding. The `type: "buyer"` claim is checked as a second,
-// independent guard — a vendor's token can never be replayed here even if
-// cookie names were ever confused.
+// Buyer auth on the single session (unified identity, 2026-12-27).
+//
+// The `buyer_auth_token` cookie is no longer issued. A buyer is a User whose
+// activeRole is "buyer"; the auth_token JWT carries that role plus the
+// paired Buyer document's id. Buyer-scoped controllers still read
+// `req.buyer.buyerId`, so this resolves it onto the request.
+
+async function resolveBuyer(req) {
+  const token = req.cookies?.auth_token;
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      if (decoded.activeRole === "buyer" && decoded.userId) {
+        let buyerId = decoded.buyerId || null;
+        if (!buyerId) {
+          const user = await User.findById(decoded.userId)
+            .select("_id email linkedBuyerId")
+            .lean();
+          buyerId = await resolveBuyerId(user);
+        }
+        if (buyerId) {
+          const buyer = await Buyer.findById(buyerId).select("_id").lean();
+          if (buyer) return { buyerId: String(buyer._id) };
+        }
+      }
+    } catch {
+      // fall through to the legacy cookie below
+    }
+  }
+
+  // (Legacy buyer_auth_token fallback removed 2026-12-29 — buyers now use
+  // the unified auth_token with activeRole "buyer".)
+  return null;
+}
+
 export const verifyBuyerAuth = async (req, res, next) => {
-  const token = req.cookies.buyer_auth_token;
-  if (!token) {
-    return res
-      .status(401)
-      .json({ success: false, message: "Not authenticated" });
-  }
-
-  let decoded;
-  try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET);
-  } catch {
-    return res
-      .status(401)
-      .json({
-        success: false,
-        message: "Session expired. Please verify again.",
-      });
-  }
-
-  if (decoded.type !== "buyer" || !decoded.buyerId) {
-    return res
-      .status(401)
-      .json({ success: false, message: "Not authenticated" });
-  }
-
-  let buyer;
-  try {
-    buyer = await Buyer.findById(decoded.buyerId).select("_id").lean();
-  } catch {
-    return res
-      .status(500)
-      .json({ success: false, message: "Something went wrong." });
-  }
+  const buyer = await resolveBuyer(req);
   if (!buyer) {
-    return res
-      .status(401)
-      .json({
-        success: false,
-        message: "Account not found. Please verify again.",
-      });
+    return res.status(401).json({ success: false, message: "Not authenticated." });
   }
-
-  req.buyer = decoded;
+  req.buyer = buyer;
   next();
 };
 
-// The same check, but never fails the request — for endpoints that must work
-// for an anonymous caller AND behave differently for a signed-in one.
-// Sets req.buyer when a valid session exists, leaves it undefined otherwise.
-//
-// Used by the OTP endpoints (2026-08-26): a buyer with no account is
-// verifying a phone to CREATE one, while a buyer already signed in with
-// Google is ATTACHING a phone to the account they already have. Same two
-// endpoints, and the difference is exactly whether a session is present.
 export const attachBuyerIfPresent = async (req, _res, next) => {
-  const token = req.cookies?.buyer_auth_token;
-  if (!token) return next();
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (decoded.type !== "buyer" || !decoded.buyerId) return next();
-    const buyer = await Buyer.findById(decoded.buyerId).select("_id").lean();
-    if (buyer) req.buyer = decoded;
-  } catch {
-    // An expired or malformed cookie simply means "not signed in" here —
-    // never an error, since every caller of this works fine without one.
-  }
+  const buyer = await resolveBuyer(req);
+  if (buyer) req.buyer = buyer;
   next();
 };

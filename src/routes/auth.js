@@ -19,6 +19,7 @@ import { updateProfile } from '../controllers/auth/updateProfile.js';
 import { resendOTP } from '../controllers/auth/resend-verification.js';
 import { requestPasswordChange, confirmPasswordChange } from '../controllers/auth/changePassword.js';
 import { updateSectors, updateFoodSettings } from '../controllers/auth/sectors.js';
+import { updateRole } from '../controllers/auth/role.js';
 
 const router = express.Router();
 
@@ -62,6 +63,7 @@ router.post("/change-password/confirm", verifyAuth, confirmPasswordChange);
 
 // Vendor sectors
 router.patch("/sectors", verifyAuth, updateSectors);
+router.patch("/role", verifyAuth, updateRole);
 
 // Food vendor settings
 router.put("/settings/food", verifyAuth, updateFoodSettings);

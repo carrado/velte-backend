@@ -15,6 +15,7 @@ import {
   recordPendingReferral,
   creditPendingReferral,
 } from "../../services/referral.service.js";
+import { signSessionToken } from "../../utils/sessionToken.js";
 import { getOrCreateStore } from "../store/store.controller.js";
 import { embedAndSaveStore } from "../../services/embedding.service.js";
 import { sectorLabel, isKnownSector } from "../../utils/sectorLabels.js";
@@ -137,16 +138,16 @@ export const register = async (req, res, next) => {
     }
 
     if (
-      !Array.isArray(sectors) ||
-      sectors.length === 0 ||
-      sectors.length > MAX_SECTORS ||
-      !sectors.every(isKnownSector)
-    ) {
-      throw new AppError(
-        `sectors must be an array of 1-${MAX_SECTORS} known sector values`,
-        400,
-      );
-    }
+ sectors !== undefined &&
+ (!Array.isArray(sectors) ||
+ sectors.length > MAX_SECTORS ||
+ !sectors.every(isKnownSector))
+) {
+ throw new AppError(
+ `sectors must be an array of up to ${MAX_SECTORS} known sector values`,
+ 400,
+ );
+}
 
     let geo;
     if (location !== undefined && location !== null) {
@@ -237,8 +238,8 @@ export const register = async (req, res, next) => {
       phone: phone || null,
       username,
       country: country,
-      sectors,
-      description: description || '',
+      sectors: Array.isArray(sectors) ? sectors : [],
+    description: description || "",
       // Discovery matching (store display + proximity) reads area/state/geo,
       // not company.location/company.state — write the real fields here so
       // the address entered at signup is actually visible/usable later.
@@ -361,22 +362,21 @@ async function loginAsBuyer(buyer, password, req, res) {
     );
   }
 
+  // One unified session cookie (unified identity, 2026-12-29): a buyer
+  // signs in with `auth_token` + activeRole "buyer", same as a vendor.
+  // A paired vendor account supplies the userId when one exists; otherwise
+  // the Buyer id is the session's subject (see /auth/me in userProfile.js).
+  const userId = buyer.linkedVendorId || buyer._id;
   const token = jwt.sign(
-    { buyerId: buyer._id, type: "buyer" },
+    {
+      userId: String(userId),
+      activeRole: "buyer",
+      buyerId: String(buyer._id),
+    },
     process.env.JWT_SECRET,
     { expiresIn: "7d" },
   );
-
-  res.cookie("buyer_auth_token", token, sessionCookieOptions());
-
-  if (buyer.linkedVendorId) {
-    const vendorToken = jwt.sign(
-      { userId: buyer.linkedVendorId },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" },
-    );
-    res.cookie("auth_token", vendorToken, sessionCookieOptions());
-  }
+  res.cookie("auth_token", token, sessionCookieOptions());
 
   return res.status(200).json({
     success: true,
@@ -446,9 +446,9 @@ async function loginAsVendor(user, password, req, res) {
   }
 
   // 🔹 If verified, generate JWT token
-  const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, {
-    expiresIn: "7d",
-  });
+  user.activeRole = "vendor";
+  await user.save();
+  const token = await signSessionToken(user, { activeRole: "vendor" });
 
   // 🔹 Set token in HttpOnly cookie
   res.cookie("auth_token", token, sessionCookieOptions());
@@ -470,14 +470,6 @@ async function loginAsVendor(user, password, req, res) {
       buyerId: linkedBuyer._id,
       vendorId: user._id,
     });
-    const buyerToken = jwt.sign(
-      { buyerId: linkedBuyer._id, type: "buyer" },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" },
-    );
-    res.cookie("buyer_auth_token", buyerToken, sessionCookieOptions());
-  } else if (req.cookies?.buyer_auth_token) {
-    res.clearCookie("buyer_auth_token", clearSessionCookieOptions());
   }
 
   // 🔹 Success response

@@ -71,6 +71,19 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: null,
   },
+  roles: {
+    buyer: { type: Boolean, default: true },
+    vendor: { type: Boolean, default: false },
+    provider: { type: Boolean, default: false },
+    employer: { type: Boolean, default: false },
+    seeker: { type: Boolean, default: false },
+  },
+  activeRole: {
+    type: String,
+    enum: ['buyer','vendor','provider','employer','seeker'],
+    default: 'buyer',
+  },
+  profileCompletion: { type: Number, default: 0 },
   phone: {
     type: String,
     default: null,
